@@ -7,7 +7,9 @@
  *   - /go2rtc/api/ws?src=<slug>   MSE over WebSocket (fMP4)
  *   - /go2rtc/api/frame.jpeg      JPEG snapshot
  *   - /go2rtc/api/streams         stream list with a producer per camera
- *   - /go2rtc/api/webrtc          502 (forces the MSE path)
+ *   - /go2rtc/api/webrtc          502 (forces the MSE path), or forwarded to
+ *                                 --webrtc <url> (any server that answers an
+ *                                 SDP offer POSTed to <url>/api/webrtc?src=)
  *
  * Like a real go2rtc restream that Frigate keeps warm, each camera has one
  * long-running encoder. A new MSE client gets the init segment right away
@@ -47,6 +49,7 @@ const GOP_SECONDS = Number(args.gop ?? 2);
 const FPS = Number(args.fps ?? 15);
 const HANDSHAKE_DELAY = Number(args["handshake-delay"] ?? 0);
 const HEALTH_DELAY = Number(args["health-delay"] ?? 0);
+const WEBRTC_URL = args.webrtc ?? null;
 const AUDIO = process.argv.includes("--audio");
 const CODEC = AUDIO
   ? 'video/mp4; codecs="avc1.640029,mp4a.40.2"'
@@ -306,6 +309,19 @@ const server = http.createServer(async (req, res) => {
       const jpg = await snapshot(src);
       res.setHeader("content-type", "image/jpeg");
       res.end(jpg);
+      return;
+    }
+    if (path === "/api/webrtc" && WEBRTC_URL && req.method === "POST") {
+      const up = http.request(
+        `${WEBRTC_URL}/api/webrtc?src=${encodeURIComponent(src)}`,
+        { method: "POST", headers: { "content-type": req.headers["content-type"] ?? "application/sdp" } },
+        (r) => {
+          res.writeHead(r.statusCode ?? 502, r.headers);
+          r.pipe(res);
+        },
+      );
+      up.on("error", () => { res.statusCode = 502; res.end(); });
+      req.pipe(up);
       return;
     }
     res.statusCode = path === "/api/webrtc" ? 502 : 404;
