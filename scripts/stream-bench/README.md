@@ -9,6 +9,10 @@ without real cameras or Frigate.
   segment first, then one fragment per frame starting at the next keyframe,
   with timestamps rebased to zero. It also serves `frame.jpeg` and
   `/api/streams`, and proxies everything else to the app.
+- `webrtc-helper.mjs` (optional) answers WebRTC offers with real H.264 over
+  RTP, so the WebRTC path can be tested too. Pass it to the mock with
+  `--webrtc http://127.0.0.1:8090`. It needs `werift` (not a project
+  dependency, see the file header).
 - `bench.mjs` uses Playwright to load the live grid ("cold") and to come back
   to it from another page ("return"). It records each camera's
   time-to-first-frame, counts cameras that stall after going live, and
@@ -36,6 +40,12 @@ node scripts/stream-bench/mock-go2rtc.mjs --cameras front,back,side,drive --gop 
 # 4. Bench
 node scripts/stream-bench/bench.mjs --runs 5
 ```
+
+Browser options: `--iphone` (iOS home-screen user agent, MediaSource only as
+ManagedMediaSource), `--no-mse` (WebRTC-only browser), `--block-autoplay`
+(play() refused until a tap) and `--block-mse-autoplay` (refused for MSE but
+allowed for WebRTC, as iOS does in Low Power Mode), plus `--headed` and `--sw`
+for a real headed Chromium with the service worker (run under `xvfb-run`).
 
 Useful mock options: `--gop <s>` (keyframe interval; real cameras are often
 2–4s), `--health-delay <ms>` (slow camera-health responses, like a phone on

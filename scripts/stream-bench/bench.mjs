@@ -28,6 +28,9 @@
  *   --block-autoplay    play() rejects with NotAllowedError until the first
  *                       tap, like iOS Low Power Mode; the bench taps the
  *                       page after --tap-after ms (default 3000)
+ *   --block-mse-autoplay  like --block-autoplay, but WebRTC (MediaStream)
+ *                       playback is still allowed — what iOS does in Low
+ *                       Power Mode. Combine with mock --webrtc.
  */
 import { createRequire } from "node:module";
 
@@ -54,7 +57,8 @@ const HEADED = process.argv.includes("--headed");
 const SW = process.argv.includes("--sw");
 const NO_MSE = process.argv.includes("--no-mse");
 const IPHONE = process.argv.includes("--iphone");
-const BLOCK_AUTOPLAY = process.argv.includes("--block-autoplay");
+const BLOCK_MSE_AUTOPLAY = process.argv.includes("--block-mse-autoplay");
+const BLOCK_AUTOPLAY = BLOCK_MSE_AUTOPLAY || process.argv.includes("--block-autoplay");
 const TAP_AFTER = Number(args["tap-after"] ?? 3000);
 // iOS home-screen apps send no "Safari" token
 const IPHONE_UA =
@@ -146,7 +150,7 @@ try {
     });
   }
   if (BLOCK_AUTOPLAY) {
-    await context.addInitScript(() => {
+    await context.addInitScript((allowMediaStream) => {
       let activated = false;
       document.addEventListener("pointerdown", () => (activated = true), true);
       // Native autoplay is refused too
@@ -161,10 +165,13 @@ try {
       };
       const play = HTMLMediaElement.prototype.play;
       HTMLMediaElement.prototype.play = function () {
-        if (!activated) return Promise.reject(new DOMException("blocked", "NotAllowedError"));
+        const exempt = allowMediaStream && this.srcObject instanceof MediaStream;
+        if (!activated && !exempt) {
+          return Promise.reject(new DOMException("blocked", "NotAllowedError"));
+        }
         return play.call(this);
       };
-    });
+    }, BLOCK_MSE_AUTOPLAY);
   }
   if (NO_MSE) {
     await context.addInitScript(() => {
@@ -200,7 +207,7 @@ try {
       const page = await context.newPage();
       await page.goto(`${BASE}/`, { waitUntil: "commit" });
       await page.waitForSelector(".camera-feed-container");
-      if (BLOCK_AUTOPLAY) {
+      if (BLOCK_AUTOPLAY && !BLOCK_MSE_AUTOPLAY) {
         setTimeout(() => page.mouse.click(5, 5).catch(() => {}), TAP_AFTER);
       }
       const res = await measure(page, 0, expected);

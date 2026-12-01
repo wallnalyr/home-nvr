@@ -109,6 +109,12 @@ function getMediaSource(): MediaSourceCtor | null {
 
 let cachedCodecs: string | null = null;
 
+// Set once this page has seen the browser refuse to autoplay an MSE
+// stream. iOS refuses muted MSE autoplay in some states (notably Low Power
+// Mode) but still autoplays WebRTC, whose video is a live MediaStream — so
+// from then on, go straight to WebRTC and the grid goes live without a tap.
+let mseAutoplayRefused = false;
+
 /**
  * Build a codec preference string for the MSE handshake.
  * go2rtc uses this to select the best codec match for the browser.
@@ -437,11 +443,14 @@ export class StreamSession {
     // something actually plays — no flicker back to "connecting".
     if (!this.gaveUp) this.setState("connecting", null);
 
-    // MSE first (smooth, buffered — what production NVRs use)
-    if (await this.connectMSE(gen)) return;
-    if (gen !== this.gen) return; // superseded while we waited
+    // MSE first (smooth, buffered — what production NVRs use), unless this
+    // browser has refused to autoplay it
+    if (!mseAutoplayRefused) {
+      if (await this.connectMSE(gen)) return;
+      if (gen !== this.gen) return; // superseded while we waited
+      this.teardown();
+    }
 
-    this.teardown();
     const rtcGen = this.gen;
     this.idle = false;
     if (await this.connectWebRTC(rtcGen)) return;
@@ -649,8 +658,14 @@ export class StreamSession {
 
           video.play().catch((err: unknown) => {
             if (gen !== this.gen || (err as Error)?.name !== "NotAllowedError") return;
-            // Autoplay refused (e.g. iOS Low Power Mode). The stream is
-            // fine; the pool replays it on the next tap anywhere.
+            if (typeof RTCPeerConnection !== "undefined") {
+              // Autoplay refused (e.g. iOS Low Power Mode) — WebRTC is
+              // still allowed to autoplay, so switch to it now
+              mseAutoplayRefused = true;
+              fail();
+              return;
+            }
+            // No fallback: keep the stream; the next tap starts it
             autoplayBlocked = true;
             if (handshakeDone) armTimeout(AUTOPLAY_BLOCKED_TIMEOUT);
           });

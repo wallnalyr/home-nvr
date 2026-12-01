@@ -274,7 +274,16 @@ export const CameraFeed = memo(function CameraFeed({
           ref={zoomTargetRef}
           className={cn("absolute inset-0", isFullscreen && "will-change-transform")}
         >
-          {/* Cached snapshot while connecting or reconnecting */}
+          {/* Live video stream — the pooled <video> element is moved in
+              here, so it keeps playing across page navigations. Never
+              hidden with opacity: WebKit is reluctant to autoplay video it
+              considers invisible, so the snapshot covers it instead. */}
+          <div
+            ref={hostRef}
+            className={cn("absolute inset-0", !isLive && "pointer-events-none")}
+          />
+
+          {/* Cached snapshot over the video while connecting or reconnecting */}
           {showSnapshot && (
             <div className="absolute inset-0 bg-black">
               {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -286,16 +295,6 @@ export const CameraFeed = memo(function CameraFeed({
               />
             </div>
           )}
-
-          {/* Live video stream — the pooled <video> element is moved in
-              here, so it keeps playing across page navigations */}
-          <div
-            ref={hostRef}
-            className={cn(
-              "absolute inset-0 transition-opacity duration-300",
-              isLive ? "opacity-100" : "opacity-0 pointer-events-none"
-            )}
-          />
         </div>
 
         {/* Corner spinner over the snapshot (kept outside the zoom target) */}
