@@ -37,32 +37,66 @@ function child(view: DataView, parent: Box, type: string): Box | null {
   return null;
 }
 
+function topLevel(view: DataView, type: string): Box | null {
+  for (const b of boxes(view, 0, view.byteLength)) {
+    if (b.type === type) return b;
+  }
+  return null;
+}
+
 /**
- * Whether a media segment starts with a sync sample (keyframe).
- * Returns null when the data isn't a parseable moof (e.g. an init
- * segment), so callers can tell "not a keyframe" from "unknown".
+ * Track ID of the video track in an init segment (ftyp+moov), or null if
+ * the data isn't an init segment or has no video track.
  */
-export function fragmentStartsWithKeyframe(data: ArrayBuffer): boolean | null {
+export function videoTrackId(init: ArrayBuffer): number | null {
+  try {
+    const view = new DataView(init);
+    const moov = topLevel(view, "moov");
+    if (!moov) return null;
+    for (const trak of boxes(view, moov.start + 8, moov.start + moov.size)) {
+      if (trak.type !== "trak") continue;
+      const tkhd = child(view, trak, "tkhd");
+      const mdia = child(view, trak, "mdia");
+      const hdlr = mdia && child(view, mdia, "hdlr");
+      if (!tkhd || !hdlr) continue;
+      // hdlr: fullbox header (12) + pre_defined (4) + handler_type
+      if (view.getUint32(hdlr.start + 16) !== 0x76696465 /* "vide" */) continue;
+      // tkhd: fullbox header, then creation/modification times (64-bit in v1)
+      const version = view.getUint8(tkhd.start + 8);
+      return view.getUint32(tkhd.start + 12 + (version === 1 ? 16 : 8));
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a media segment starts a video GOP: it carries the video track
+ * and its first video sample is a sync sample (keyframe).
+ *
+ * go2rtc sends each track in its own moof, and every audio sample is a
+ * sync sample — so only the video track's flags count. Returns null when
+ * that can't be determined (not a moof, no fragment for the video track),
+ * so callers can tell "not a keyframe" from "unknown".
+ */
+export function fragmentStartsWithKeyframe(
+  data: ArrayBuffer,
+  videoTrack: number,
+): boolean | null {
   try {
     const view = new DataView(data);
-    let moof: Box | null = null;
-    for (const b of boxes(view, 0, view.byteLength)) {
-      if (b.type === "moof") {
-        moof = b;
-        break;
-      }
-    }
+    const moof = topLevel(view, "moof");
     if (!moof) return null;
 
-    // First video-bearing traf — go2rtc puts video first
-    const traf = child(view, moof, "traf");
-    if (!traf) return null;
-    const tfhd = child(view, traf, "tfhd");
-    const trun = child(view, traf, "trun");
-    if (!trun) return null;
+    for (const traf of boxes(view, moof.start + 8, moof.start + moof.size)) {
+      if (traf.type !== "traf") continue;
+      const tfhd = child(view, traf, "tfhd");
+      if (!tfhd || view.getUint32(tfhd.start + 12) !== videoTrack) continue;
+      const trun = child(view, traf, "trun");
+      if (!trun) return null;
 
-    let flags: number | null = null;
-    if (tfhd) {
+      let flags: number | null = null;
       const tf = view.getUint32(tfhd.start + 8) & 0xffffff;
       let o = tfhd.start + 16; // fullbox header + track_ID
       if (tf & 0x1) o += 8; // base_data_offset
@@ -70,21 +104,22 @@ export function fragmentStartsWithKeyframe(data: ArrayBuffer): boolean | null {
       if (tf & 0x8) o += 4; // default_sample_duration
       if (tf & 0x10) o += 4; // default_sample_size
       if (tf & 0x20) flags = view.getUint32(o); // default_sample_flags
-    }
 
-    const rf = view.getUint32(trun.start + 8) & 0xffffff;
-    let o = trun.start + 16; // fullbox header + sample_count
-    if (rf & 0x1) o += 4; // data_offset
-    if (rf & 0x4) {
-      flags = view.getUint32(o); // first_sample_flags
-    } else if (rf & 0x400) {
-      if (rf & 0x100) o += 4; // sample_duration
-      if (rf & 0x200) o += 4; // sample_size
-      flags = view.getUint32(o); // sample_flags of sample 0
+      const rf = view.getUint32(trun.start + 8) & 0xffffff;
+      o = trun.start + 16; // fullbox header + sample_count
+      if (rf & 0x1) o += 4; // data_offset
+      if (rf & 0x4) {
+        flags = view.getUint32(o); // first_sample_flags
+      } else if (rf & 0x400) {
+        if (rf & 0x100) o += 4; // sample_duration
+        if (rf & 0x200) o += 4; // sample_size
+        flags = view.getUint32(o); // sample_flags of sample 0
+      }
+      if (flags === null) return null;
+      // sample_is_non_sync_sample
+      return (flags & 0x10000) === 0;
     }
-    if (flags === null) return null;
-    // sample_is_non_sync_sample
-    return (flags & 0x10000) === 0;
+    return null; // no fragment for the video track (e.g. audio)
   } catch {
     return null;
   }
