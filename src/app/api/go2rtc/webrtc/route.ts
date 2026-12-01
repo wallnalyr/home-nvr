@@ -16,7 +16,10 @@ export async function POST(request: NextRequest) {
         method: "POST",
         headers: { "Content-Type": request.headers.get("content-type") || "application/sdp" },
         body,
-        signal: AbortSignal.timeout(10000),
+        // go2rtc answers only after starting the stream's producers, which
+        // for a first viewer can include an ffmpeg audio transcoder. Kept
+        // just above the client's 15s handshake allowance.
+        signal: AbortSignal.timeout(16000),
       }
     );
 

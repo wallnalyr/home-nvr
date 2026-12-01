@@ -30,12 +30,22 @@ const RETRY_DELAYS = [1000, 2000, 4000];
 // trying quietly in the background so it heals without a tap.
 const SLOW_RETRY_MS = 15000;
 
-// Handshake must complete fast (go2rtc reachable, stream exists) — but once
-// go2rtc has answered, the first frame can legitimately take a full keyframe
-// interval plus buffering, so it gets a separate, longer allowance.
-const MSE_HANDSHAKE_TIMEOUT = 4000;
-const MSE_MEDIA_TIMEOUT = 12000;
-const WEBRTC_TIMEOUT = 5000;
+// Each attempt gets two allowances:
+//  - Handshake (go2rtc's MSE reply / WebRTC SDP answer). go2rtc only
+//    answers after it has started every producer the viewer needs, which
+//    for a stream's first viewer can include spinning up an ffmpeg audio
+//    transcoder — several seconds on real hardware. A short handshake
+//    timeout killed exactly those first attempts, so cameras spun and
+//    failed on a fresh open but worked once the stream was warm (e.g.
+//    after navigating away and back). An unreachable go2rtc still fails
+//    fast: the socket errors or the request fails long before this.
+//  - First frame, after the handshake: up to a full keyframe interval plus
+//    buffering (and ICE/DTLS for WebRTC).
+const HANDSHAKE_TIMEOUT = 15000;
+const MEDIA_TIMEOUT = 12000;
+// While autoplay is blocked (iOS Low Power Mode) the connection is fine —
+// it's waiting for a tap. Keep it open instead of failing and retrying.
+const AUTOPLAY_BLOCKED_TIMEOUT = 120000;
 
 // Keep streams alive this long after the app is backgrounded, so quick
 // app switches resume instantly instead of paying a full reconnect.
@@ -73,9 +83,29 @@ const RATE_AGGRESSIVE = 1.1;
 // second of going live.
 const STALL_TIMEOUT_MS = 6000;
 
-const isSafari =
+// WebKit (Safari, every iOS browser, and iOS home-screen apps — whose user
+// agent has no "Safari" token) doesn't handle variable playback rate well
+const isWebKit =
   typeof navigator !== "undefined" &&
-  /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+  (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (/AppleWebKit/.test(navigator.userAgent) &&
+      !/Chrome|Chromium|Edg|OPR|Android/.test(navigator.userAgent)));
+
+type MediaSourceCtor = typeof MediaSource;
+
+/**
+ * MediaSource implementation to use. iPhone has no MediaSource — only
+ * ManagedMediaSource (iOS 17.1+), which runs the same fMP4 path. Without
+ * it, iPhones were forced onto WebRTC.
+ */
+function getMediaSource(): MediaSourceCtor | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as {
+    MediaSource?: MediaSourceCtor;
+    ManagedMediaSource?: MediaSourceCtor;
+  };
+  return w.MediaSource ?? w.ManagedMediaSource ?? null;
+}
 
 let cachedCodecs: string | null = null;
 
@@ -85,7 +115,8 @@ let cachedCodecs: string | null = null;
  */
 function getSupportedCodecs(): string {
   if (cachedCodecs !== null) return cachedCodecs;
-  if (typeof window === "undefined" || !("MediaSource" in window)) return "";
+  const MS = getMediaSource();
+  if (!MS) return "";
 
   const candidates = [
     // H.264 profiles (High, Main, Baseline)
@@ -105,7 +136,7 @@ function getSupportedCodecs(): string {
 
   const supported = candidates.filter((codec) => {
     try {
-      return MediaSource.isTypeSupported(
+      return MS.isTypeSupported(
         codec.startsWith("hvc1") || codec.startsWith("avc1")
           ? `video/mp4; codecs="${codec}"`
           : `audio/mp4; codecs="${codec}"`,
@@ -266,6 +297,16 @@ export class StreamSession {
       }
     }, waitMs);
   };
+
+  /**
+   * Retry play() after a user gesture — needed when autoplay was refused
+   * (iOS Low Power Mode refuses even muted inline autoplay).
+   */
+  kick(): void {
+    if (this.destroyed || this.idle) return;
+    const v = this.video;
+    if (v.paused && (v.srcObject || v.hasAttribute("src"))) v.play().catch(() => {});
+  }
 
   /** Called when the video element has just been placed into a new host. */
   resume(): void {
@@ -454,7 +495,8 @@ export class StreamSession {
   private connectMSE(gen: number): Promise<boolean> {
     return new Promise((resolve) => {
       const video = this.video;
-      if (typeof window === "undefined" || !("MediaSource" in window)) {
+      const MS = getMediaSource();
+      if (!MS) {
         resolve(false);
         return;
       }
@@ -473,10 +515,15 @@ export class StreamSession {
         this.clearTimer("attemptTimer");
         this.attemptTimer = setTimeout(fail, ms);
       };
-      armTimeout(MSE_HANDSHAKE_TIMEOUT);
+      armTimeout(HANDSHAKE_TIMEOUT);
+      let handshakeDone = false;
+      let autoplayBlocked = false;
 
-      const ms = new MediaSource();
+      const ms = new MS();
       this.ms = ms;
+      // ManagedMediaSource only opens when remote playback (AirPlay) is
+      // disabled or an alternative source is provided
+      video.disableRemotePlayback = true;
       this.msUrl = URL.createObjectURL(ms);
       video.src = this.msUrl;
 
@@ -545,7 +592,8 @@ export class StreamSession {
                 if (msg.type === "mse" && msg.value && !sourceBuffer) {
                   // Handshake complete — go2rtc is alive and the stream
                   // exists. Swap to the longer first-frame allowance.
-                  armTimeout(MSE_MEDIA_TIMEOUT);
+                  handshakeDone = true;
+                  armTimeout(autoplayBlocked ? AUTOPLAY_BLOCKED_TIMEOUT : MEDIA_TIMEOUT);
                   sourceBuffer = ms.addSourceBuffer(msg.value);
                   sourceBuffer.mode = "segments";
                   sourceBuffer.addEventListener("updateend", () => {
@@ -599,7 +647,13 @@ export class StreamSession {
             this.markLive(gen, "mse");
           };
 
-          video.play().catch(() => {});
+          video.play().catch((err: unknown) => {
+            if (gen !== this.gen || (err as Error)?.name !== "NotAllowedError") return;
+            // Autoplay refused (e.g. iOS Low Power Mode). The stream is
+            // fine; the pool replays it on the next tap anywhere.
+            autoplayBlocked = true;
+            if (handshakeDone) armTimeout(AUTOPLAY_BLOCKED_TIMEOUT);
+          });
 
           // Buffer management, stall watchdog, playback rate catchup
           let lastPos = -1;
@@ -626,7 +680,7 @@ export class StreamSession {
               if (behind > CATCHUP_SEEK) {
                 video.currentTime = liveEdge - 0.2;
                 video.playbackRate = RATE_NORMAL;
-              } else if (isSafari) {
+              } else if (isWebKit) {
                 // Safari doesn't handle variable playback rate well — seek instead
                 if (behind > CATCHUP_HIGH) video.currentTime = liveEdge - 0.2;
               } else if (behind > CATCHUP_HIGH) {
@@ -668,8 +722,13 @@ export class StreamSession {
       };
       const fail = () => finish(false);
       this.pendingFail = fail;
-      this.clearTimer("attemptTimer");
-      this.attemptTimer = setTimeout(fail, WEBRTC_TIMEOUT);
+      const armTimeout = (ms: number) => {
+        this.clearTimer("attemptTimer");
+        this.attemptTimer = setTimeout(fail, ms);
+      };
+      armTimeout(HANDSHAKE_TIMEOUT);
+      let handshakeDone = false;
+      let autoplayBlocked = false;
 
       (async () => {
         try {
@@ -689,7 +748,11 @@ export class StreamSession {
             if (gen !== this.gen) return;
             if (event.streams[0]) {
               video.srcObject = event.streams[0];
-              video.play().catch(() => {});
+              video.play().catch((err: unknown) => {
+                if (gen !== this.gen || (err as Error)?.name !== "NotAllowedError") return;
+                autoplayBlocked = true;
+                if (handshakeDone) armTimeout(AUTOPLAY_BLOCKED_TIMEOUT);
+              });
             }
           };
 
@@ -726,6 +789,10 @@ export class StreamSession {
           const answer = await res.text();
           if (gen !== this.gen) return;
           await pc.setRemoteDescription(new RTCSessionDescription({ type: "answer", sdp: answer }));
+          if (gen !== this.gen) return;
+          // go2rtc answered — now allow for ICE/DTLS and the first keyframe
+          handshakeDone = true;
+          armTimeout(autoplayBlocked ? AUTOPLAY_BLOCKED_TIMEOUT : MEDIA_TIMEOUT);
         } catch {
           if (gen === this.gen) fail();
         }

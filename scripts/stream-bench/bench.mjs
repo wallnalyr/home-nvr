@@ -18,6 +18,16 @@
  * Usage:
  *   node scripts/stream-bench/bench.mjs [--base http://localhost:8080] \
  *     [--password changeme] [--runs 5] [--away 3000] [--watch 15000]
+ *
+ * Realism options (closer to a real browser, run under xvfb-run):
+ *   --headed            headed Chromium (real autoplay policy, compositor)
+ *   --sw                leave the service worker enabled
+ *   --no-mse            hide MediaSource entirely (WebRTC-only browser)
+ *   --iphone            iPhone code path: iOS home-screen user agent, and
+ *                       MediaSource only as ManagedMediaSource (iOS 17.1+)
+ *   --block-autoplay    play() rejects with NotAllowedError until the first
+ *                       tap, like iOS Low Power Mode; the bench taps the
+ *                       page after --tap-after ms (default 3000)
  */
 import { createRequire } from "node:module";
 
@@ -40,6 +50,15 @@ const AWAY_PAGE = args["away-page"] ?? "/cameras";
 const WATCH_MS = Number(args.watch ?? 15000);
 const TIMEOUT = Number(args.timeout ?? 20000);
 const SCENARIOS = (args.scenarios ?? "cold,return").split(",");
+const HEADED = process.argv.includes("--headed");
+const SW = process.argv.includes("--sw");
+const NO_MSE = process.argv.includes("--no-mse");
+const IPHONE = process.argv.includes("--iphone");
+const BLOCK_AUTOPLAY = process.argv.includes("--block-autoplay");
+const TAP_AFTER = Number(args["tap-after"] ?? 3000);
+// iOS home-screen apps send no "Safari" token
+const IPHONE_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
 
 /**
  * Per-camera time-to-live (ms since t0, page clock), then watch for drops.
@@ -111,13 +130,56 @@ function summarize(label, samples, expected) {
   );
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({ headless: !HEADED });
 try {
   const context = await browser.newContext({
     viewport: { width: 1280, height: 900 },
     // Headless Chromium crashes the tab when the service worker touches the
-    // notifications API; the SW plays no part in streaming.
-    serviceWorkers: "block",
+    // notifications API, so it is blocked unless --sw (use with --headed)
+    serviceWorkers: SW ? "allow" : "block",
+    ...(IPHONE ? { userAgent: IPHONE_UA } : {}),
+  });
+  if (IPHONE) {
+    await context.addInitScript(() => {
+      window.ManagedMediaSource = window.MediaSource;
+      delete window.MediaSource;
+    });
+  }
+  if (BLOCK_AUTOPLAY) {
+    await context.addInitScript(() => {
+      let activated = false;
+      document.addEventListener("pointerdown", () => (activated = true), true);
+      // Native autoplay is refused too
+      Object.defineProperty(HTMLMediaElement.prototype, "autoplay", {
+        get: () => false,
+        set: () => {},
+      });
+      const setAttribute = Element.prototype.setAttribute;
+      Element.prototype.setAttribute = function (name, value) {
+        if (this instanceof HTMLMediaElement && name === "autoplay") return;
+        return setAttribute.call(this, name, value);
+      };
+      const play = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (!activated) return Promise.reject(new DOMException("blocked", "NotAllowedError"));
+        return play.call(this);
+      };
+    });
+  }
+  if (NO_MSE) {
+    await context.addInitScript(() => {
+      delete window.MediaSource;
+      delete window.ManagedMediaSource;
+    });
+  }
+  // Surface client errors — they're often the whole story
+  context.on("page", (page) => {
+    page.on("pageerror", (e) => console.log(`  [pageerror] ${e.message}`));
+    page.on("console", (m) => {
+      if (m.type() === "error" || m.type() === "warning") {
+        console.log(`  [console.${m.type()}] ${m.text().slice(0, 200)}`);
+      }
+    });
   });
   const login = await context.request.post(`${BASE}/api/auth/login`, {
     data: { username: "admin", password: PASSWORD },
@@ -138,6 +200,9 @@ try {
       const page = await context.newPage();
       await page.goto(`${BASE}/`, { waitUntil: "commit" });
       await page.waitForSelector(".camera-feed-container");
+      if (BLOCK_AUTOPLAY) {
+        setTimeout(() => page.mouse.click(5, 5).catch(() => {}), TAP_AFTER);
+      }
       const res = await measure(page, 0, expected);
       await page.close();
       const opened = (await sockets(context)).opened - before;
