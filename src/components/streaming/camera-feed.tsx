@@ -6,6 +6,7 @@ import { Loader2, VideoOff, Volume2, VolumeX, X } from "lucide-react";
 import { useGo2rtcStream } from "@/hooks/use-go2rtc-stream";
 import { usePinchZoom } from "@/hooks/use-pinch-zoom";
 import { useImmersive } from "@/hooks/use-immersive";
+import { shouldRetryOnHealth } from "@/lib/stream-health-retry";
 
 // Show last snapshot with small spinner for this long before full offline state
 const GRACE_PERIOD_MS = 15000;
@@ -25,7 +26,8 @@ export const CameraFeed = memo(function CameraFeed({
   eventCount,
   serverOffline,
 }: CameraFeedProps) {
-  const { status, videoRef, retry, recover, setFullscreen } = useGo2rtcStream(cameraSlug);
+  const { status, videoRef, hostRef, retry, recover, setFullscreen } =
+    useGo2rtcStream(cameraSlug);
 
   const isLive = status === "live" && !serverOffline;
 
@@ -70,14 +72,12 @@ export const CameraFeed = memo(function CameraFeed({
   const showFullSpinner =
     status === "connecting" && !serverOffline && !inGracePeriod && !showSnapshot;
 
-  // Auto-retry when server health says camera is online but client gave up
+  // Kick the stream when server health says the camera is reachable
   const prevServerOfflineRef = useRef<boolean | undefined>(serverOffline);
   useEffect(() => {
     const prev = prevServerOfflineRef.current;
     prevServerOfflineRef.current = serverOffline;
-    if (serverOffline === false && prev !== false && status !== "live") {
-      retry();
-    }
+    if (shouldRetryOnHealth(prev, serverOffline, status)) retry();
   }, [serverOffline, status, retry]);
 
   // --- Fullscreen with pinch-zoom ---
@@ -287,14 +287,12 @@ export const CameraFeed = memo(function CameraFeed({
             </div>
           )}
 
-          {/* Live video stream */}
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted
+          {/* Live video stream — the pooled <video> element is moved in
+              here, so it keeps playing across page navigations */}
+          <div
+            ref={hostRef}
             className={cn(
-              "absolute inset-0 w-full h-full object-contain transition-opacity duration-300",
+              "absolute inset-0 transition-opacity duration-300",
               isLive ? "opacity-100" : "opacity-0 pointer-events-none"
             )}
           />
