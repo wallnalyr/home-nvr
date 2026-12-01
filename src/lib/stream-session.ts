@@ -14,7 +14,7 @@
  * tear down or mark live the attempt that replaced it.
  */
 
-import { fragmentStartsWithKeyframe } from "@/lib/fmp4";
+import { fragmentStartsWithKeyframe, videoTrackId } from "@/lib/fmp4";
 
 export type StreamStatus = "connecting" | "live" | "offline";
 export type StreamMethod = "mse" | "webrtc" | null;
@@ -498,11 +498,16 @@ export class StreamSession {
 
           let sourceBuffer: SourceBuffer | null = null;
           const queue: ArrayBuffer[] = [];
-          // Buffered start times of keyframe fragments, oldest first
+          // Buffered start times of video keyframe fragments, oldest first
           const keyframes: number[] = [];
+          // Video track ID from the init segment; until known, no keyframes
+          // are recorded and trimming stays in its conservative fallback
+          let videoTrack: number | null = null;
 
           const append = (sb: SourceBuffer, data: ArrayBuffer) => {
-            if (fragmentStartsWithKeyframe(data)) {
+            if (videoTrack === null) {
+              videoTrack = videoTrackId(data);
+            } else if (fragmentStartsWithKeyframe(data, videoTrack)) {
               // A fragment lands where the buffer currently ends
               const at = sb.buffered.length > 0 ? sb.buffered.end(sb.buffered.length - 1) : 0;
               keyframes.push(at);
