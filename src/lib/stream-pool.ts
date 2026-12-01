@@ -56,6 +56,13 @@ function parking(): HTMLDivElement {
 function bindVisibility() {
   if (g.__streamPoolVisibilityBound) return;
   g.__streamPoolVisibilityBound = true;
+  // Any tap retries playback of streams whose autoplay was refused
+  const kickAll = () => {
+    for (const entry of pool.values()) entry.session.kick();
+  };
+  for (const type of ["pointerdown", "touchend", "keydown"]) {
+    document.addEventListener(type, kickAll, { capture: true, passive: true });
+  }
   document.addEventListener("visibilitychange", () => {
     const hidden = document.visibilityState === "hidden";
     for (const [slug, entry] of pool) {
