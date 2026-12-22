@@ -7,8 +7,8 @@ type RouteContext = { params: Promise<{ path: string[] }> };
 export async function GET(request: NextRequest, context: RouteContext) {
   const { path } = await context.params;
 
-  // Prevent path traversal — reject segments that could escape /vod/
-  if (path.some((s) => s === ".." || s.startsWith("/") || s === ".")) {
+  // Real VOD paths only use these characters
+  if (path.some((s) => !/^[A-Za-z0-9_.,:-]+$/.test(s) || /^\.+$/.test(s))) {
     return new NextResponse(null, { status: 400 });
   }
 
@@ -43,7 +43,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
     // For ts segments and other binary data, stream directly
     const headers: Record<string, string> = {
       "Content-Type": contentType,
-      "Cache-Control": "public, max-age=3600",
+      "Cache-Control": "private, max-age=3600",
     };
     const contentLength = res.headers.get("content-length");
     if (contentLength) {

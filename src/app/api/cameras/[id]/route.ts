@@ -5,6 +5,7 @@ import {
   DEFAULT_ENABLED_AUDIO,
   normalizeAudioLabels,
 } from "@/lib/objects";
+import { withoutRtspUrls } from "@/lib/redact";
 import { isValidMaskPayload, MAX_MASK_JSON_LENGTH } from "@/lib/frigate-masks";
 import { z } from "zod/v4";
 
@@ -81,7 +82,7 @@ export async function GET(_request: NextRequest, context: RouteContext) {
   }
 
   return NextResponse.json({
-    ...camera,
+    ...withoutRtspUrls(camera),
     hasSubStream: !!camera.rtspSubUrl,
   });
 }
@@ -156,7 +157,7 @@ export async function PUT(request: NextRequest, context: RouteContext) {
     refreshWarmerCameras();
 
     const response: Record<string, unknown> = {
-      ...camera,
+      ...withoutRtspUrls(camera),
       hasSubStream: !!camera.rtspSubUrl,
     };
     if (configWarning) {

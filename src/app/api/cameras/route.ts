@@ -5,6 +5,7 @@ import {
   DEFAULT_ENABLED_OBJECTS,
   normalizeAudioLabels,
 } from "@/lib/objects";
+import { withoutRtspUrls } from "@/lib/redact";
 import { isValidMaskPayload, MAX_MASK_JSON_LENGTH } from "@/lib/frigate-masks";
 import { z } from "zod/v4";
 
@@ -61,14 +62,19 @@ const createCameraSchema = z.object({
   sortOrder: z.number().int().min(0).default(0),
 });
 
-export async function GET() {
+/**
+ * Camera list. The RTSP URLs hold each camera's address and login, so they
+ * are left out unless asked for with ?connection=1 (the camera edit form).
+ */
+export async function GET(request: NextRequest) {
+  const withConnection = request.nextUrl.searchParams.get("connection") === "1";
   const cameras = await prisma.camera.findMany({
     orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
     include: { zones: true },
   });
   return NextResponse.json(
     cameras.map((cam) => ({
-      ...cam,
+      ...(withConnection ? cam : withoutRtspUrls(cam)),
       hasSubStream: !!cam.rtspSubUrl,
     }))
   );
@@ -137,7 +143,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(
       {
-        ...camera,
+        ...withoutRtspUrls(camera),
         hasSubStream: !!data.rtspSubUrl,
         ...(configWarning ? { configWarning } : {}),
       },

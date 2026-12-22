@@ -34,8 +34,11 @@ services:
       mqtt:
         condition: service_started
     networks:
-      - traefik-proxy
-      - default
+      traefik-proxy:
+        # Name Traefik uses for the login check on live video (see frigate)
+        aliases:
+          - home-nvr-app
+      default:
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.home-nvr.rule=Host(`${APP_HOST:-camera.internal}`)"
@@ -50,7 +53,9 @@ services:
       - /tmp/cache:size=1g
     shm_size: 512mb
     ports:
-      - "8554:8554"
+      # RTSP restream. It has no login, so only this server itself can open it.
+      # Set RTSP_BIND to 0.0.0.0 to let other devices on your network use it.
+      - "${RTSP_BIND:-127.0.0.1}:8554:8554"
       - "8555:8555/tcp"
       - "8555:8555/udp"
     environment:
@@ -84,11 +89,15 @@ services:
       - traefik-proxy
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.go2rtc.rule=Host(`${APP_HOST:-camera.internal}`) && PathPrefix(`/go2rtc/`)"
+      # go2rtc has no login of its own. Only the live-video address is routed
+      # to it, and the app checks the login first (/api/auth/stream).
+      - "traefik.http.routers.go2rtc.rule=Host(`${APP_HOST:-camera.internal}`) && Path(`/go2rtc/api/ws`)"
       - "traefik.http.routers.go2rtc.entrypoints=websecure"
       - "traefik.http.routers.go2rtc.tls=true"
+      - "traefik.http.middlewares.go2rtc-auth.forwardauth.address=http://home-nvr-app:3000/api/auth/stream"
+      - "traefik.http.middlewares.go2rtc-auth.forwardauth.authrequestheaders=Cookie"
       - "traefik.http.middlewares.go2rtc-strip.stripprefix.prefixes=/go2rtc"
-      - "traefik.http.routers.go2rtc.middlewares=go2rtc-strip"
+      - "traefik.http.routers.go2rtc.middlewares=go2rtc-auth,go2rtc-strip"
       - "traefik.http.services.go2rtc.loadbalancer.server.port=1984"
     restart: unless-stopped
 

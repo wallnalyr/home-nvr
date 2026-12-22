@@ -32,7 +32,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
     const responseHeaders: Record<string, string> = {
       "Content-Type": "video/mp4",
       "Accept-Ranges": "bytes",
-      "Cache-Control": "public, max-age=3600",
+      "Cache-Control": "private, max-age=3600",
     };
 
     const contentLength = res.headers.get("content-length");

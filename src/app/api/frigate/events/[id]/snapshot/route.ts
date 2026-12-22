@@ -19,7 +19,7 @@ export async function GET(_request: NextRequest, context: RouteContext) {
     return new NextResponse(buffer, {
       headers: {
         "Content-Type": "image/jpeg",
-        "Cache-Control": "public, max-age=3600",
+        "Cache-Control": "private, max-age=3600",
       },
     });
   } catch {

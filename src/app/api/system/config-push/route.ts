@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { redactCredentials } from "@/lib/redact";
 
 const FRIGATE_URL = process.env.FRIGATE_URL || "http://frigate:5000";
 
@@ -11,7 +12,7 @@ export async function POST() {
     const { generateFrigateConfig } = await import("@/lib/frigate-config-gen");
     configYaml = await generateFrigateConfig();
     results.configGenerated = true;
-    results.configPreview = configYaml.substring(0, 2000);
+    results.configPreview = redactCredentials(configYaml).substring(0, 2000);
     results.configLength = configYaml.length;
   } catch (err) {
     results.configGenerated = false;
@@ -49,7 +50,7 @@ export async function POST() {
       ok: res.ok,
       status: res.status,
       statusText: res.statusText,
-      responseBody: responseText.substring(0, 1000),
+      responseBody: redactCredentials(responseText).substring(0, 1000),
     };
   } catch (err) {
     results.frigateSave = {

@@ -13,6 +13,7 @@ const PUBLIC_PATHS = [
   "/api/auth/login",
   "/api/auth/logout",
   "/api/auth/refresh",
+  // Answers {"status":"ok"} without a login; details need one
   "/api/system/health",
   // Authenticated by its own API key (see src/app/api/snapshot/[slug]) —
   // callers are kiosk devices with no browser session
@@ -22,6 +23,16 @@ const PUBLIC_PATHS = [
   "/sw.js",
 ];
 
+// Files the login page, the installed app, and push notifications load
+// without a session. Listed one by one, so nothing else is public by accident.
+const PUBLIC_FILES = new Set([
+  "/favicon.ico",
+  "/apple-touch-icon.png",
+  "/badge-mono.png",
+  "/icon-192x192.png",
+  "/icon-512x512.png",
+]);
+
 function isPublicPath(pathname: string): boolean {
   return PUBLIC_PATHS.some(
     (p) => pathname === p || pathname.startsWith(p + "/"),
@@ -29,15 +40,7 @@ function isPublicPath(pathname: string): boolean {
 }
 
 function isStaticAsset(pathname: string): boolean {
-  return (
-    pathname.startsWith("/_next/") ||
-    pathname.startsWith("/icon") ||
-    pathname.startsWith("/apple") ||
-    pathname.startsWith("/badge") ||
-    pathname.endsWith(".png") ||
-    pathname.endsWith(".ico") ||
-    pathname.endsWith(".svg")
-  );
+  return pathname.startsWith("/_next/static/") || PUBLIC_FILES.has(pathname);
 }
 
 export async function middleware(request: NextRequest) {
@@ -99,5 +102,5 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
+  matcher: ["/((?!_next/static/).*)"],
 };
