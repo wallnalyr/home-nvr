@@ -12,6 +12,10 @@
  * decoded or re-encoded: the cost per camera is its own bitrate over the
  * container network plus one keyframe interval of video in memory.
  *
+ * Cameras with a sub stream get a second relay for it. Its keyframes are ten
+ * times smaller or so, which is what counts on a phone network: the player
+ * starts on it and moves to the full stream once that is running.
+ *
  * Runs server-side only; served by /api/live/[slug].
  */
 
@@ -21,6 +25,7 @@ import {
   fragmentTiming,
   trackTimescales,
   videoTrackId,
+  stampBox,
   withDecodeTime,
 } from "@/lib/fmp4";
 
@@ -47,6 +52,9 @@ const RECONNECT_MAX_MS = 5000;
 const MAX_LAG_SECONDS = 0.5;
 // Hard cap for a viewer that has stopped reading altogether
 const VIEWER_MAX_BYTES = 32 * 1024 * 1024;
+// Stamps (see stampBox) count from here, so that video from before the viewer
+// came can be told apart from what came after
+const STAMP_AT_ATTACH = 1_000_000;
 // Fragments are handed to the network in chunks of about this size
 const CHUNK_BYTES = 256 * 1024;
 
@@ -71,6 +79,7 @@ export class LiveViewer {
   // the next jump) continues exactly where the previous one stopped
   private origin = 0;
   private originArrivedAt = 0;
+  private readonly attachedAt = Date.now();
   private bases = new Map<number, number>();
   private lastVideoStart: number | null = null;
   private lastVideoEnd = 0;
@@ -126,8 +135,9 @@ export class LiveViewer {
       this.queuedBytes -= fragment.data.length;
       const data = this.retime(fragment, restart);
       if (!data) continue;
-      parts.push(data);
-      bytes += data.length;
+      const stamp = stampBox(STAMP_AT_ATTACH + fragment.arrivedAt - this.attachedAt);
+      parts.push(stamp, data);
+      bytes += stamp.length + data.length;
     }
     const out = new Uint8Array(bytes);
     let off = 0;
@@ -231,13 +241,17 @@ export class LiveRelay {
     };
   }
 
-  /** A viewer that starts with everything since the last keyframe. */
-  attach(): LiveViewer | null {
+  /**
+   * A viewer that starts with everything since the last keyframe — or, with
+   * `fromNext`, at the next one, for a player that already shows something
+   * and shouldn't fill the line with older video.
+   */
+  attach(fromNext = false): LiveViewer | null {
     if (!this.ready || !this.init || !this.mime || this.videoTrack === null) return null;
     const viewer = new LiveViewer(this.mime, this.init, this.videoTrack, this.scales, (v) =>
       this.viewers.delete(v),
     );
-    for (const f of this.gop) viewer.push(f);
+    if (!fromNext) for (const f of this.gop) viewer.push(f);
     this.viewers.add(viewer);
     return viewer;
   }
@@ -384,7 +398,7 @@ export class LiveRelay {
 const g = globalThis as unknown as { __liveRelays?: Map<string, LiveRelay> };
 const relays: Map<string, LiveRelay> = (g.__liveRelays ??= new Map());
 
-/** Run exactly one relay per enabled camera. */
+/** Run exactly one relay per given go2rtc stream. */
 export function syncLiveRelays(slugs: string[]): void {
   for (const [slug, relay] of relays) {
     if (!slugs.includes(slug)) {
@@ -399,4 +413,9 @@ export function syncLiveRelays(slugs: string[]): void {
 
 export function getLiveRelay(slug: string): LiveRelay | null {
   return relays.get(slug) ?? null;
+}
+
+/** go2rtc's name for a camera's sub stream (see frigate-config-gen.ts). */
+export function lightStream(slug: string): string {
+  return `${slug}_sub`;
 }

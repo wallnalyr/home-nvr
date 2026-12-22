@@ -34,6 +34,7 @@ export function CameraGrid({ cameras }: CameraGridProps) {
           cameraName={camera.name}
           cameraSlug={camera.slug}
           eventCount={eventCounts[camera.slug] || 0}
+          hasLight={camera.hasSubStream}
           serverOffline={health[camera.slug]?.online === false}
         />
       ))}

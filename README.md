@@ -128,6 +128,9 @@ A video can only start at a keyframe, and go2rtc makes each new viewer wait for 
 
 - **Cost**: no decoding or re-encoding. Per camera, its own bitrate between the containers and one keyframe interval of video in memory (about 2 MB for 4 Mbps and a 4 s interval, 24 MB at most).
 - **In the browser**: the video goes live on a canvas first, which is quickest, and the normal video player takes over about a second later. Where the browser refuses to autoplay (iOS Low Power Mode), the canvas stays until you open the camera fullscreen, which also brings the sound.
+- **Sub stream**: a camera with a sub stream URL starts on that stream and moves to the main one while it plays: at once on the home network, one camera at a time elsewhere, and not at all while the connection is too slow for it. Away from home this makes the biggest difference, so set it for every camera (**Cameras** > the camera > RTSP URL (Sub Stream)). Its own keyframes are small, and it costs the server nothing extra since the camera makes it.
+- **Camera settings**: H.264 on both streams, and an I-frame interval of 1 to 2 seconds (frame rate × seconds; on Hikvision under Video/Audio > Video).
+- **Slow anyway?** Settings > System shows how long the last few openings took on that device, step by step. "light start 0 of 4" means that no camera has a working sub stream.
 - **Fallback**: if the relay has nothing for a camera, the player connects to go2rtc directly, as before.
 - Use HTTPS with HTTP/2 (Traefik's default). Over plain HTTP, browsers allow only six connections, so only the first four cameras use the relay.
 

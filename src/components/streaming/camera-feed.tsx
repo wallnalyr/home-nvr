@@ -10,6 +10,8 @@ import { shouldRetryOnHealth } from "@/lib/stream-health-retry";
 
 // Show last snapshot with small spinner for this long before full offline state
 const GRACE_PERIOD_MS = 15000;
+// Fetch the still picture only if live video takes longer than this
+const POSTER_DELAY_MS = 2500;
 
 interface CameraFeedProps {
   cameraName: string;
@@ -17,6 +19,8 @@ interface CameraFeedProps {
   className?: string;
   eventCount?: number;
   serverOffline?: boolean;
+  /** The camera has a sub stream, which live view can start on */
+  hasLight?: boolean;
 }
 
 export const CameraFeed = memo(function CameraFeed({
@@ -25,9 +29,10 @@ export const CameraFeed = memo(function CameraFeed({
   className,
   eventCount,
   serverOffline,
+  hasLight = false,
 }: CameraFeedProps) {
   const { status, videoRef, hostRef, retry, recover, setFullscreen } =
-    useGo2rtcStream(cameraSlug);
+    useGo2rtcStream(cameraSlug, hasLight);
 
   const isLive = status === "live" && !serverOffline;
 
@@ -56,18 +61,25 @@ export const CameraFeed = memo(function CameraFeed({
   const showFullOffline = serverOffline && !inGracePeriod;
   const showClientOffline = status === "offline" && !serverOffline && !inGracePeriod;
 
-  // Snapshot poster: the server caches a recent frame for every camera, so
-  // show it immediately while the stream connects (initial load) or
-  // reconnects (grace period) — the live video fades in over it. Hidden
-  // again if the image itself fails to load (e.g. no cached frame yet).
+  // Snapshot poster: the server caches a recent frame for every camera, to
+  // show when the stream takes long to connect (initial load) or reconnect
+  // (grace period). Hidden again if the image itself fails to load (e.g. no
+  // cached frame yet).
   const [snapshotFailed, setSnapshotFailed] = useState(false);
   // A live stream means the warmer has frames again — allow the poster
   // on the next interruption even if an early fetch failed.
   if (isLive && snapshotFailed) setSnapshotFailed(false);
-  const showSnapshot =
-    !serverOffline &&
-    !snapshotFailed &&
-    (inGracePeriod || (status === "connecting" && !wasLive));
+  // The poster is a full-size picture, and loading it along with the video
+  // delays the video on a slow connection — so only when that takes a while
+  const waiting = !serverOffline && (inGracePeriod || (status === "connecting" && !wasLive));
+  const [posterDue, setPosterDue] = useState(false);
+  if (!waiting && posterDue) setPosterDue(false);
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => setPosterDue(true), POSTER_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [waiting]);
+  const showSnapshot = waiting && posterDue && !snapshotFailed;
 
   const showFullSpinner =
     status === "connecting" && !serverOffline && !inGracePeriod && !showSnapshot;
