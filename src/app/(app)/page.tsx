@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/db";
 import { LiveView } from "@/components/streaming/live-view";
+import { earlyRequestScript } from "@/lib/relay-feed";
 import type { Camera } from "@/types/camera";
 
 export const dynamic = "force-dynamic";
@@ -29,5 +30,11 @@ export default async function LivePage() {
     };
   }) as Camera[];
 
-  return <LiveView initialCameras={safeCameras} />;
+  const live = cameras.filter((cam) => cam.enabled).map((cam) => cam.slug);
+  return (
+    <>
+      <script dangerouslySetInnerHTML={{ __html: earlyRequestScript(live) }} />
+      <LiveView initialCameras={safeCameras} />
+    </>
+  );
 }

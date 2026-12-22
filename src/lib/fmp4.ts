@@ -1,5 +1,6 @@
 /**
- * Minimal fragmented-MP4 inspection for the live MSE player.
+ * Minimal fragmented-MP4 handling for live video, shared by the browser
+ * player and the server-side live relay (live-relay.ts).
  *
  * go2rtc sends one moof+mdat per WebSocket message. To trim the
  * SourceBuffer safely the player needs to know where keyframes are:
@@ -7,6 +8,14 @@
  * frame up to the next keyframe, so trimming to an arbitrary time can
  * delete the frames currently playing and freeze the video.
  */
+
+export type Bytes = ArrayBuffer | Uint8Array;
+
+function viewOf(data: Bytes): DataView {
+  return data instanceof Uint8Array
+    ? new DataView(data.buffer, data.byteOffset, data.byteLength)
+    : new DataView(data);
+}
 
 interface Box {
   type: string;
@@ -48,9 +57,9 @@ function topLevel(view: DataView, type: string): Box | null {
  * Track ID of the video track in an init segment (ftyp+moov), or null if
  * the data isn't an init segment or has no video track.
  */
-export function videoTrackId(init: ArrayBuffer): number | null {
+export function videoTrackId(init: Bytes): number | null {
   try {
-    const view = new DataView(init);
+    const view = viewOf(init);
     const moov = topLevel(view, "moov");
     if (!moov) return null;
     for (const trak of boxes(view, moov.start + 8, moov.start + moov.size)) {
@@ -81,11 +90,11 @@ export function videoTrackId(init: ArrayBuffer): number | null {
  * so callers can tell "not a keyframe" from "unknown".
  */
 export function fragmentStartsWithKeyframe(
-  data: ArrayBuffer,
+  data: Bytes,
   videoTrack: number,
 ): boolean | null {
   try {
-    const view = new DataView(data);
+    const view = viewOf(data);
     const moof = topLevel(view, "moof");
     if (!moof) return null;
 
@@ -122,5 +131,194 @@ export function fragmentStartsWithKeyframe(
     return null; // no fragment for the video track (e.g. audio)
   } catch {
     return null;
+  }
+}
+
+/** Timescale (units per second) of every track in an init segment. */
+export function trackTimescales(init: Bytes): Map<number, number> {
+  const out = new Map<number, number>();
+  try {
+    const view = viewOf(init);
+    const moov = topLevel(view, "moov");
+    if (!moov) return out;
+    for (const trak of boxes(view, moov.start + 8, moov.start + moov.size)) {
+      if (trak.type !== "trak") continue;
+      const tkhd = child(view, trak, "tkhd");
+      const mdia = child(view, trak, "mdia");
+      const mdhd = mdia && child(view, mdia, "mdhd");
+      if (!tkhd || !mdhd) continue;
+      const id = view.getUint32(tkhd.start + 12 + (view.getUint8(tkhd.start + 8) === 1 ? 16 : 8));
+      const scale = view.getUint32(mdhd.start + 12 + (view.getUint8(mdhd.start + 8) === 1 ? 16 : 8));
+      if (scale > 0) out.set(id, scale);
+    }
+  } catch {
+    /* malformed — return what was read */
+  }
+  return out;
+}
+
+/**
+ * Decoder configuration record (avcC / hvcC payload) of the video track,
+ * as WebCodecs' VideoDecoder wants it, or null if there is none.
+ */
+export function videoDescription(init: Bytes): Uint8Array | null {
+  try {
+    const view = viewOf(init);
+    const moov = topLevel(view, "moov");
+    if (!moov) return null;
+    for (const trak of boxes(view, moov.start + 8, moov.start + moov.size)) {
+      if (trak.type !== "trak") continue;
+      const mdia = child(view, trak, "mdia");
+      const minf = mdia && child(view, mdia, "minf");
+      const stbl = minf && child(view, minf, "stbl");
+      const stsd = stbl && child(view, stbl, "stsd");
+      if (!stsd) continue;
+      // stsd: fullbox header (12) + entry_count (4), then the sample entry;
+      // a visual sample entry has 78 bytes of fields before its child boxes
+      const entry = stsd.start + 16;
+      const end = entry + view.getUint32(entry);
+      for (const b of boxes(view, entry + 8 + 78, Math.min(end, stsd.start + stsd.size))) {
+        if (b.type === "avcC" || b.type === "hvcC") {
+          return new Uint8Array(view.buffer, view.byteOffset + b.start + 8, b.size - 8).slice();
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export interface FragmentTiming {
+  track: number;
+  /** Decode time of the first sample, in the track's timescale */
+  decodeTime: number;
+  samples: number;
+}
+
+function readTfdt(view: DataView, tfdt: Box): number {
+  const o = tfdt.start + 12;
+  return view.getUint8(tfdt.start + 8) === 1
+    ? view.getUint32(o) * 0x100000000 + view.getUint32(o + 4)
+    : view.getUint32(o);
+}
+
+/** Track and timing of a media fragment, or null if it isn't one. */
+export function fragmentTiming(data: Bytes): FragmentTiming | null {
+  try {
+    const view = viewOf(data);
+    const moof = topLevel(view, "moof");
+    const traf = moof && child(view, moof, "traf");
+    const tfhd = traf && child(view, traf, "tfhd");
+    const tfdt = traf && child(view, traf, "tfdt");
+    const trun = traf && child(view, traf, "trun");
+    if (!tfhd || !tfdt || !trun) return null;
+    return {
+      track: view.getUint32(tfhd.start + 12),
+      decodeTime: readTfdt(view, tfdt),
+      samples: view.getUint32(trun.start + 12),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Copy of a fragment with its decode time replaced. The timeline of a
+ * long-running stream starts hours before a viewer joins, and each track's
+ * clock drifts on its own, so every viewer gets its own zero.
+ */
+export function withDecodeTime(data: Uint8Array, decodeTime: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(data);
+  const view = viewOf(out);
+  const moof = topLevel(view, "moof");
+  const traf = moof && child(view, moof, "traf");
+  const tfdt = traf && child(view, traf, "tfdt");
+  if (!tfdt) return out;
+  const t = Math.max(0, Math.round(decodeTime));
+  const o = tfdt.start + 12;
+  if (view.getUint8(tfdt.start + 8) === 1) {
+    view.setUint32(o, Math.floor(t / 0x100000000));
+    view.setUint32(o + 4, t % 0x100000000);
+  } else {
+    view.setUint32(o, t % 0x100000000);
+  }
+  return out;
+}
+
+/** Payload of the fragment's mdat box (the encoded sample). */
+export function fragmentPayload(data: Bytes): Uint8Array | null {
+  const view = viewOf(data);
+  const mdat = topLevel(view, "mdat");
+  if (!mdat) return null;
+  return new Uint8Array(view.buffer, view.byteOffset + mdat.start + 8, mdat.size - 8);
+}
+
+/**
+ * Cuts a byte stream back into init segments (ftyp+moov) and fragments
+ * (moof+mdat), however the bytes were chunked in transit.
+ */
+export class Fmp4Splitter {
+  private chunks: Uint8Array[] = [];
+  private length = 0;
+  private scanned = 0; // bytes of complete boxes at the front of the data
+
+  constructor(private readonly maxBytes = 64 * 1024 * 1024) {}
+
+  push(chunk: Uint8Array): Uint8Array<ArrayBuffer>[] {
+    if (chunk.length === 0) return [];
+    this.chunks.push(chunk);
+    this.length += chunk.length;
+    if (this.length > this.maxBytes) throw new Error("fMP4 unit too large");
+
+    const out: Uint8Array<ArrayBuffer>[] = [];
+    for (;;) {
+      const size = this.peek(this.scanned, 8);
+      if (!size) break;
+      const boxSize = viewOf(size).getUint32(0);
+      if (boxSize < 8) throw new Error("not an fMP4 stream");
+      if (this.scanned + boxSize > this.length) break;
+      this.scanned += boxSize;
+      const type = String.fromCharCode(size[4], size[5], size[6], size[7]);
+      if (type === "moov" || type === "mdat") out.push(this.take(this.scanned));
+    }
+    return out;
+  }
+
+  /** Copy of `n` bytes at `at`, or null if they haven't arrived yet. */
+  private peek(at: number, n: number): Uint8Array | null {
+    if (at + n > this.length) return null;
+    const out = new Uint8Array(n);
+    let filled = 0;
+    let off = 0;
+    for (const c of this.chunks) {
+      const from = at + filled - off;
+      if (from < c.length) {
+        const part = c.subarray(from, from + n - filled);
+        out.set(part, filled);
+        filled += part.length;
+        if (filled === n) break;
+      }
+      off += c.length;
+    }
+    return out;
+  }
+
+  private take(n: number): Uint8Array<ArrayBuffer> {
+    const out = this.peek(0, n) as Uint8Array<ArrayBuffer>;
+    let drop = n;
+    while (drop > 0) {
+      const c = this.chunks[0];
+      if (c.length <= drop) {
+        drop -= c.length;
+        this.chunks.shift();
+      } else {
+        this.chunks[0] = c.subarray(drop);
+        drop = 0;
+      }
+    }
+    this.length -= n;
+    this.scanned = 0;
+    return out;
   }
 }

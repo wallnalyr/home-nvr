@@ -1,6 +1,13 @@
 /**
- * StreamSession — one live go2rtc stream (MSE with WebRTC fallback) bound
- * to a video element it owns.
+ * StreamSession — one live camera stream bound to an element it owns.
+ *
+ * Video normally comes from the app server's live relay (relay-feed.ts),
+ * which has everything since the last keyframe ready. It is live on a canvas
+ * within a fraction of a second; then the video element, playing the same
+ * data through MediaSource, takes over underneath. Where the browser refuses
+ * to autoplay that (iOS Low Power Mode), the canvas simply stays until the
+ * user taps. If the relay has nothing for this camera, go2rtc is used
+ * directly: MSE, then WebRTC.
  *
  * The session is a plain object rather than React state so it can outlive
  * the component that displays it: the stream pool keeps it connected for a
@@ -14,10 +21,18 @@
  * tear down or mark live the attempt that replaced it.
  */
 
-import { fragmentStartsWithKeyframe, videoTrackId } from "@/lib/fmp4";
+import { CanvasPlayer, canPlayOnCanvas } from "@/lib/canvas-player";
+import {
+  Fmp4Splitter,
+  fragmentStartsWithKeyframe,
+  fragmentTiming,
+  trackTimescales,
+  videoTrackId,
+} from "@/lib/fmp4";
+import { RelayFeed, type FeedSink } from "@/lib/relay-feed";
 
 export type StreamStatus = "connecting" | "live" | "offline";
-export type StreamMethod = "mse" | "webrtc" | null;
+export type StreamMethod = "mse" | "canvas" | "webrtc" | null;
 
 export interface StreamSnapshot {
   status: StreamStatus;
@@ -25,7 +40,9 @@ export interface StreamSnapshot {
 }
 
 const MAX_RETRIES = 3;
-const RETRY_DELAYS = [1000, 2000, 4000];
+// The first retry is almost immediate: a stream that drops (network change,
+// phone back from sleep) is usually available again right away
+const RETRY_DELAYS = [250, 2000, 4000];
 // After the fast retries are spent the feed shows offline, but keeps
 // trying quietly in the background so it heals without a tap.
 const SLOW_RETRY_MS = 15000;
@@ -42,6 +59,14 @@ const SLOW_RETRY_MS = 15000;
 //  - First frame, after the handshake: up to a full keyframe interval plus
 //    buffering (and ICE/DTLS for WebRTC).
 const HANDSHAKE_TIMEOUT = 15000;
+// The relay has video in hand, so a canvas that stays empty this long has a
+// decoder problem — fall back to WebRTC
+const CANVAS_TIMEOUT = 5000;
+// Let the canvas get live before the video element starts decoding the same
+// video, so the two don't compete
+const TAKEOVER_DELAY = 750;
+// The video element has to keep up with live this long before it is shown
+const TAKEOVER_SETTLED_MS = 250;
 const MEDIA_TIMEOUT = 12000;
 // While autoplay is blocked (iOS Low Power Mode) the connection is fine —
 // it's waiting for a tap. Keep it open instead of failing and retrying.
@@ -55,6 +80,11 @@ export const HIDDEN_TEARDOWN_GRACE_MS = 15000;
 // camera that connects briefly then drops can't retry forever at full speed.
 const STABLE_MS = 5000;
 
+// Back from the background, a stream that has been silent this long is taken
+// for dead: phones cut suspended connections without telling the page, and
+// reconnecting is quicker than waiting to find out.
+const RESUME_SILENCE_MS = 1000;
+
 const BUFFER_TRIM_INTERVAL = 2000;
 // Trim the SourceBuffer once this much is buffered behind the playhead.
 // Trims only ever cut at a keyframe at or before the playhead: remove()
@@ -66,6 +96,17 @@ const BUFFER_TRIM_BEHIND_SECONDS = 3;
 // Without keyframe info (unparseable fragments), only trim very old data
 const BUFFER_FALLBACK_MAX_SECONDS = 60;
 const BUFFER_FALLBACK_KEEP_SECONDS = 30;
+
+// A stream opens with everything since the last keyframe. While that is
+// coming in, playback jumps to its end whenever it is further behind than
+// this, at most this often, until it has kept up for a moment.
+const STARTUP_BEHIND = 0.4;
+const STARTUP_SEEK_MS = 200;
+const STARTUP_SETTLED_MS = 1000;
+const LIVE_EDGE_MARGIN = 0.15;
+
+// Media waiting for the SourceBuffer; more than this and it isn't keeping up
+const MAX_QUEUE_BYTES = 48 * 1024 * 1024;
 
 // Playback rate catchup thresholds
 const CATCHUP_THRESHOLD = 0.5; // start catching up when >0.5s behind
@@ -111,9 +152,14 @@ let cachedCodecs: string | null = null;
 
 // Set once this page has seen the browser refuse to autoplay an MSE
 // stream. iOS refuses muted MSE autoplay in some states (notably Low Power
-// Mode) but still autoplays WebRTC, whose video is a live MediaStream — so
-// from then on, go straight to WebRTC and the grid goes live without a tap.
+// Mode). From then on the canvas keeps playing until a tap; without one,
+// WebRTC is used, whose video is a live MediaStream and may autoplay.
 let mseAutoplayRefused = false;
+// Set when this browser turns out not to decode the video for a canvas, so
+// it isn't tried again
+let canvasFailed = false;
+let decoderErrors = 0;
+const MAX_DECODER_ERRORS = 2;
 
 /**
  * Build a codec preference string for the MSE handshake.
@@ -167,7 +213,10 @@ function liveEdgeOf(video: HTMLVideoElement): number | null {
 
 export class StreamSession {
   readonly slug: string;
+  /** What gets placed on the page: the video, with a canvas over it */
+  readonly element: HTMLDivElement;
   readonly video: HTMLVideoElement;
+  private readonly canvas: HTMLCanvasElement;
 
   private snapshot: StreamSnapshot = { status: "connecting", method: null };
   private listeners = new Set<() => void>();
@@ -182,12 +231,17 @@ export class StreamSession {
   private msUrl: string | null = null;
   private pc: RTCPeerConnection | null = null;
   private abort: AbortController | null = null;
+  private feed: RelayFeed | null = null;
+  private painter: CanvasPlayer | null = null;
+  private takingOver = false;
 
   private attemptTimer: ReturnType<typeof setTimeout> | null = null;
   private trimTimer: ReturnType<typeof setInterval> | null = null;
   private stableTimer: ReturnType<typeof setTimeout> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private recoverTimer: ReturnType<typeof setTimeout> | null = null;
+  private takeoverTimer: ReturnType<typeof setTimeout> | null = null;
+  private paintTimer: ReturnType<typeof setInterval> | null = null;
   private hiddenTeardownTimer: ReturnType<typeof setTimeout> | null = null;
 
   private retryCount = 0;
@@ -197,6 +251,7 @@ export class StreamSession {
   private destroyed = false;
   private fullscreen = false;
   private hiddenAt: number | null = null;
+  private lastDataAt = 0; // last video received from go2rtc over MSE
 
   constructor(slug: string) {
     this.slug = slug;
@@ -208,14 +263,14 @@ export class StreamSession {
     video.setAttribute("muted", "");
     video.setAttribute("playsinline", "");
     video.setAttribute("webkit-playsinline", "");
-    Object.assign(video.style, {
-      position: "absolute",
-      inset: "0",
-      width: "100%",
-      height: "100%",
-      objectFit: "contain",
-    });
+    const fill = { position: "absolute", inset: "0", width: "100%", height: "100%" };
+    Object.assign(video.style, fill, { objectFit: "contain" });
     this.video = video;
+    this.canvas = document.createElement("canvas");
+    Object.assign(this.canvas.style, fill, { objectFit: "contain", display: "none" });
+    this.element = document.createElement("div");
+    Object.assign(this.element.style, fill);
+    this.element.append(video, this.canvas);
   }
 
   // --- External store (useSyncExternalStore) ---
@@ -257,8 +312,13 @@ export class StreamSession {
     void this.connect();
   };
 
+  /**
+   * Fullscreen starts with a tap, which lifts any autoplay refusal: hand
+   * over to the video element now, since only that has sound.
+   */
   setFullscreen = (active: boolean): void => {
     this.fullscreen = active;
+    if (active && this.painter && !this.takingOver) void this.takeOver();
   };
 
   destroy(): void {
@@ -267,7 +327,7 @@ export class StreamSession {
     this.teardown();
     this.clearTimer("retryTimer");
     this.clearTimer("hiddenTeardownTimer");
-    this.video.remove();
+    this.element.remove();
     this.listeners.clear();
   }
 
@@ -282,6 +342,7 @@ export class StreamSession {
       if (this.idle) this.start();
       return;
     }
+    if (this.painter) return; // always paints the newest frame
     const video = this.video;
     const edge = liveEdgeOf(video);
     if (edge !== null && edge - video.currentTime > 0.3) {
@@ -321,7 +382,7 @@ export class StreamSession {
       this.start();
       return;
     }
-    if (!this.live) return; // an attempt is already in flight
+    if (!this.live || this.painter) return; // in flight, or on the canvas
     const edge = liveEdgeOf(this.video);
     const behind = edge !== null ? edge - this.video.currentTime : 0;
     if (this.video.paused || behind > CATCHUP_HIGH) this.recover(1500);
@@ -352,7 +413,10 @@ export class StreamSession {
     const hiddenFor = this.hiddenAt !== null ? Date.now() - this.hiddenAt : 0;
     this.hiddenAt = null;
     this.clearTimer("hiddenTeardownTimer");
-    if (this.live && hiddenFor < HIDDEN_TEARDOWN_GRACE_MS) {
+    const silent =
+      this.snapshot.method !== "webrtc" &&
+      Date.now() - Math.max(this.lastDataAt, this.feed?.lastDataAt ?? 0) > RESUME_SILENCE_MS;
+    if (this.live && hiddenFor < HIDDEN_TEARDOWN_GRACE_MS && !silent) {
       this.recover();
     } else if (this.live || this.idle || this.gaveUp) {
       this.retry();
@@ -368,6 +432,7 @@ export class StreamSession {
       | "stableTimer"
       | "retryTimer"
       | "recoverTimer"
+      | "takeoverTimer"
       | "hiddenTeardownTimer",
   ) {
     const t = this[name];
@@ -385,10 +450,8 @@ export class StreamSession {
     this.clearTimer("attemptTimer");
     this.clearTimer("stableTimer");
     this.clearTimer("recoverTimer");
-    if (this.trimTimer) {
-      clearInterval(this.trimTimer);
-      this.trimTimer = null;
-    }
+    this.clearTimer("takeoverTimer");
+    this.takingOver = false;
     if (this.ws) {
       this.ws.onopen = null;
       this.ws.onmessage = null;
@@ -400,6 +463,37 @@ export class StreamSession {
         /* ignore */
       }
       this.ws = null;
+    }
+    this.feed?.close();
+    this.feed = null;
+    this.closePainter();
+    this.abort?.abort();
+    this.abort = null;
+    if (this.pc) {
+      this.pc.ontrack = null;
+      this.pc.onconnectionstatechange = null;
+      this.pc.close();
+      this.pc = null;
+    }
+    this.releaseVideo();
+    this.live = false;
+    this.idle = true;
+  }
+
+  private closePainter(): void {
+    if (this.paintTimer) clearInterval(this.paintTimer);
+    this.paintTimer = null;
+    if (this.painter) this.feed?.detach(this.painter);
+    this.painter?.close();
+    this.painter = null;
+    this.canvas.style.display = "none";
+  }
+
+  /** Detach whatever is playing in the video element. */
+  private releaseVideo(): void {
+    if (this.trimTimer) {
+      clearInterval(this.trimTimer);
+      this.trimTimer = null;
     }
     if (this.ms?.readyState === "open") {
       try {
@@ -413,14 +507,6 @@ export class StreamSession {
       URL.revokeObjectURL(this.msUrl);
       this.msUrl = null;
     }
-    this.abort?.abort();
-    this.abort = null;
-    if (this.pc) {
-      this.pc.ontrack = null;
-      this.pc.onconnectionstatechange = null;
-      this.pc.close();
-      this.pc = null;
-    }
     const video = this.video;
     video.onplaying = null;
     video.playbackRate = RATE_NORMAL;
@@ -429,35 +515,64 @@ export class StreamSession {
       video.removeAttribute("src");
       video.load();
     }
-    this.live = false;
-    this.idle = true;
   }
 
+  /** Connect, trying each way of playing in turn. */
   private async connect(): Promise<void> {
     this.clearTimer("retryTimer");
     this.teardown();
     if (this.destroyed) return;
     this.idle = false;
-    const gen = this.gen;
+    let gen = this.gen;
     // While quietly retrying after giving up, keep showing offline until
     // something actually plays — no flicker back to "connecting".
     if (!this.gaveUp) this.setState("connecting", null);
 
-    // MSE first (smooth, buffered — what production NVRs use), unless this
-    // browser has refused to autoplay it
-    if (!mseAutoplayRefused) {
-      if (await this.connectMSE(gen)) return;
-      if (gen !== this.gen) return; // superseded while we waited
-      this.teardown();
+    const feed = new RelayFeed(this.slug);
+    this.feed = feed;
+    const relayed = await feed.open();
+    if (gen !== this.gen) return; // superseded while we waited
+
+    if (relayed && canPlayOnCanvas() && !canvasFailed) {
+      if (await this.connectCanvas(gen, feed)) {
+        this.takeoverTimer = setTimeout(() => {
+          this.takeoverTimer = null;
+          if (!mseAutoplayRefused && !this.takingOver) void this.takeOver();
+        }, TAKEOVER_DELAY);
+        return;
+      }
+      if (gen !== this.gen) return;
+      this.closePainter();
     }
 
-    const rtcGen = this.gen;
+    if (!mseAutoplayRefused) {
+      if (await this.connectMSE(gen, relayed ? feed : null)) return;
+      if (gen !== this.gen) return;
+    }
+    this.teardown();
+
+    gen = this.gen;
     this.idle = false;
-    if (await this.connectWebRTC(rtcGen)) return;
-    if (rtcGen !== this.gen) return;
+    if (await this.connectWebRTC(gen)) return;
+    if (gen !== this.gen) return;
 
     this.teardown();
     this.scheduleRetry();
+  }
+
+  /**
+   * Start the video element on the same feed underneath the live canvas,
+   * and show it once it keeps up with live. If it can't play (autoplay
+   * refused, usually), the canvas just carries on.
+   */
+  private async takeOver(): Promise<void> {
+    const { gen, feed } = this;
+    if (!this.painter || !feed) return;
+    this.takingOver = true;
+    const ok = await this.connectMSE(gen, feed);
+    if (gen !== this.gen) return;
+    this.takingOver = false;
+    if (!ok) this.releaseVideo();
   }
 
   private scheduleRetry(): void {
@@ -490,10 +605,17 @@ export class StreamSession {
   private markLive(gen: number, method: StreamMethod): void {
     // "playing" fires again after every live-edge underflow — only the
     // first one per attempt is a transition
-    if (gen !== this.gen || this.live) return;
+    if (gen !== this.gen) return;
+    if (method === "canvas") {
+      this.canvas.style.display = "block";
+    } else {
+      this.closePainter();
+      this.feed?.settle();
+    }
+    this.setState("live", method);
+    if (this.live) return; // a takeover: it has been live all along
     this.live = true;
     this.gaveUp = false;
-    this.setState("live", method);
     this.clearTimer("stableTimer");
     this.stableTimer = setTimeout(() => {
       this.stableTimer = null;
@@ -501,7 +623,11 @@ export class StreamSession {
     }, STABLE_MS);
   }
 
-  private connectMSE(gen: number): Promise<boolean> {
+  /**
+   * Play through MediaSource, from the relay's feed or else straight from
+   * go2rtc. During a takeover the canvas is what's live until this keeps up.
+   */
+  private connectMSE(gen: number, feed: RelayFeed | null): Promise<boolean> {
     return new Promise((resolve) => {
       const video = this.video;
       const MS = getMediaSource();
@@ -520,6 +646,14 @@ export class StreamSession {
       };
       const fail = () => finish(false);
       this.pendingFail = fail;
+      const takeover = this.takingOver;
+      const showing = () => this.snapshot.method === "mse";
+      const stale = () => gen !== this.gen || (resolved && !showing());
+      /** This player broke: a dropped stream if it is the one on screen. */
+      const broken = () => {
+        if (showing()) this.onDrop(gen);
+        else fail();
+      };
       const armTimeout = (ms: number) => {
         this.clearTimer("attemptTimer");
         this.attemptTimer = setTimeout(fail, ms);
@@ -535,183 +669,297 @@ export class StreamSession {
       video.disableRemotePlayback = true;
       this.msUrl = URL.createObjectURL(ms);
       video.src = this.msUrl;
-
-      ms.addEventListener("error", () => {
-        if (gen === this.gen) fail();
+      const opened = new Promise<void>((r) => {
+        ms.addEventListener("sourceopen", () => r(), { once: true });
       });
 
-      ms.addEventListener(
-        "sourceopen",
-        () => {
-          if (gen !== this.gen) return;
+      ms.addEventListener("error", () => {
+        if (!stale()) fail();
+      });
 
-          const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-          const ws = new WebSocket(
-            `${wsProtocol}//${window.location.host}/go2rtc/api/ws?src=${encodeURIComponent(this.slug)}`,
-          );
-          this.ws = ws;
-          ws.binaryType = "arraybuffer";
+      let sourceBuffer: SourceBuffer | null = null;
+      let queue: Uint8Array<ArrayBuffer>[] = [];
+      let queuedBytes = 0;
+      // Start times of video keyframes in the buffer, oldest first
+      const keyframes: number[] = [];
+      let videoTrack: number | null = null;
+      let videoScale = 90000;
+      let settledAt: number | null = null; // start-up catch-up finished
+      let keptUpSince: number | null = null;
+      let lastSeekAt = 0;
 
-          let sourceBuffer: SourceBuffer | null = null;
-          const queue: ArrayBuffer[] = [];
-          // Buffered start times of video keyframe fragments, oldest first
-          const keyframes: number[] = [];
-          // Video track ID from the init segment; until known, no keyframes
-          // are recorded and trimming stays in its conservative fallback
-          let videoTrack: number | null = null;
+      const trim = (sb: SourceBuffer) => {
+        if (sb.updating || sb.buffered.length === 0) return;
+        const start = sb.buffered.start(0);
+        const pos = video.currentTime;
+        let cut = -1;
+        for (const k of keyframes) if (k <= pos) cut = k;
+        if (cut >= 0) {
+          if (cut - start > BUFFER_TRIM_BEHIND_SECONDS) {
+            sb.remove(start, cut);
+            while (keyframes.length > 0 && keyframes[0] < cut) keyframes.shift();
+          }
+        } else if (pos - start > BUFFER_FALLBACK_MAX_SECONDS) {
+          sb.remove(start, pos - BUFFER_FALLBACK_KEEP_SECONDS);
+        }
+      };
 
-          const append = (sb: SourceBuffer, data: ArrayBuffer) => {
-            if (videoTrack === null) {
-              videoTrack = videoTrackId(data);
-            } else if (fragmentStartsWithKeyframe(data, videoTrack)) {
-              // A fragment lands where the buffer currently ends
-              const at = sb.buffered.length > 0 ? sb.buffered.end(sb.buffered.length - 1) : 0;
-              keyframes.push(at);
-              if (keyframes.length > 64) keyframes.shift();
-            }
-            sb.appendBuffer(data);
-          };
+      /** Append everything waiting as one piece — a whole backlog at once. */
+      const flush = () => {
+        const sb = sourceBuffer;
+        if (!sb || sb.updating || queue.length === 0) return;
+        const batch = new Uint8Array(queuedBytes);
+        let off = 0;
+        for (const part of queue) {
+          batch.set(part, off);
+          off += part.length;
+        }
+        queue = [];
+        queuedBytes = 0;
+        try {
+          sb.appendBuffer(batch);
+        } catch {
+          // Usually QuotaExceeded — free space for the next segment
+          try {
+            trim(sb);
+          } catch {
+            /* ignore */
+          }
+        }
+      };
 
-          const trim = (sb: SourceBuffer) => {
-            if (sb.updating || sb.buffered.length === 0) return;
-            const start = sb.buffered.start(0);
-            const pos = video.currentTime;
-            let cut = -1;
-            for (const k of keyframes) if (k <= pos) cut = k;
-            if (cut >= 0) {
-              if (cut - start > BUFFER_TRIM_BEHIND_SECONDS) {
-                sb.remove(start, cut);
-                while (keyframes.length > 0 && keyframes[0] < cut) keyframes.shift();
-              }
-            } else if (pos - start > BUFFER_FALLBACK_MAX_SECONDS) {
-              sb.remove(start, pos - BUFFER_FALLBACK_KEEP_SECONDS);
-            }
-          };
+      const enqueue = (data: Uint8Array<ArrayBuffer>) => {
+        this.lastDataAt = Date.now();
+        if (videoTrack !== null && fragmentStartsWithKeyframe(data, videoTrack)) {
+          const timing = fragmentTiming(data);
+          if (timing) keyframes.push(timing.decodeTime / videoScale);
+          if (keyframes.length > 64) keyframes.shift();
+        }
+        queue.push(data);
+        queuedBytes += data.length;
+        if (queuedBytes > MAX_QUEUE_BYTES) return broken();
+        flush();
+      };
 
-          ws.onopen = () => {
-            const codecs = getSupportedCodecs();
-            ws.send(JSON.stringify({ type: "mse", ...(codecs ? { value: codecs } : {}) }));
-          };
+      /** Bring playback to the live edge while the opening backlog lands. */
+      const catchUpAtStart = () => {
+        if (settledAt !== null || queue.length > 0) return;
+        const edge = liveEdgeOf(video);
+        if (edge === null) return;
+        const now = performance.now();
+        if (edge - video.currentTime > STARTUP_BEHIND) {
+          keptUpSince = null;
+          if (now - lastSeekAt < STARTUP_SEEK_MS) return;
+          lastSeekAt = now;
+          video.currentTime = edge - LIVE_EDGE_MARGIN;
+        } else if (!video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+          keptUpSince ??= now;
+          if (takeover && !showing() && now - keptUpSince > TAKEOVER_SETTLED_MS) {
+            finish(true);
+            this.markLive(gen, "mse");
+          }
+          if (now - keptUpSince > STARTUP_SETTLED_MS) settledAt = now;
+        }
+      };
 
-          ws.onmessage = (event) => {
-            if (gen !== this.gen) return;
+      const begin = (mime: string): boolean => {
+        // Handshake complete — swap to the longer first-frame allowance
+        handshakeDone = true;
+        armTimeout(autoplayBlocked ? AUTOPLAY_BLOCKED_TIMEOUT : MEDIA_TIMEOUT);
+        try {
+          sourceBuffer = ms.addSourceBuffer(mime);
+          sourceBuffer.mode = "segments";
+        } catch {
+          return false;
+        }
+        sourceBuffer.addEventListener("updateend", () => {
+          if (stale()) return;
+          try {
+            catchUpAtStart();
+          } catch {
+            /* ignore */
+          }
+          flush();
+        });
+        return true;
+      };
+
+      const onInit = (init: Uint8Array<ArrayBuffer>) => {
+        videoTrack = videoTrackId(init);
+        if (videoTrack !== null) videoScale = trackTimescales(init).get(videoTrack) ?? videoScale;
+        enqueue(init);
+      };
+
+      const openSocket = () => {
+        const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(
+          `${wsProtocol}//${window.location.host}/go2rtc/api/ws?src=${encodeURIComponent(this.slug)}`,
+        );
+        this.ws = ws;
+        ws.binaryType = "arraybuffer";
+        const splitter = new Fmp4Splitter();
+        let gotInit = false;
+
+        ws.onopen = () => {
+          const codecs = getSupportedCodecs();
+          ws.send(JSON.stringify({ type: "mse", ...(codecs ? { value: codecs } : {}) }));
+        };
+        ws.onmessage = (event) => {
+          if (stale()) return;
+          try {
             if (typeof event.data === "string") {
-              try {
-                const msg = JSON.parse(event.data);
-                if (msg.type === "mse" && msg.value && !sourceBuffer) {
-                  // Handshake complete — go2rtc is alive and the stream
-                  // exists. Swap to the longer first-frame allowance.
-                  handshakeDone = true;
-                  armTimeout(autoplayBlocked ? AUTOPLAY_BLOCKED_TIMEOUT : MEDIA_TIMEOUT);
-                  sourceBuffer = ms.addSourceBuffer(msg.value);
-                  sourceBuffer.mode = "segments";
-                  sourceBuffer.addEventListener("updateend", () => {
-                    if (queue.length > 0 && sourceBuffer && !sourceBuffer.updating) {
-                      try {
-                        append(sourceBuffer, queue.shift()!);
-                      } catch {
-                        /* ignore — next segment will retry */
-                      }
-                    }
-                  });
-                } else if (msg.type === "error") {
-                  fail();
-                }
-              } catch {
+              const msg = JSON.parse(event.data);
+              if (msg.type === "mse" && msg.value && !sourceBuffer) {
+                if (!begin(msg.value)) fail();
+              } else if (msg.type === "error") {
                 fail();
               }
               return;
             }
-
-            if (!sourceBuffer) return;
-
-            if (sourceBuffer.updating || queue.length > 0) {
-              if (queue.length < 30) queue.push(event.data);
-            } else {
-              try {
-                append(sourceBuffer, event.data);
-              } catch {
-                // Usually QuotaExceeded — free space for the next segment
-                try {
-                  trim(sourceBuffer);
-                } catch {
-                  /* ignore */
-                }
-              }
-            }
-          };
-
-          ws.onerror = () => {
-            if (gen === this.gen) fail();
-          };
-          ws.onclose = () => {
-            if (gen !== this.gen) return;
-            if (this.live) this.onDrop(gen);
-            else fail();
-          };
-
-          video.onplaying = () => {
-            if (gen !== this.gen) return;
-            finish(true);
-            this.markLive(gen, "mse");
-          };
-
-          video.play().catch((err: unknown) => {
-            if (gen !== this.gen || (err as Error)?.name !== "NotAllowedError") return;
-            if (typeof RTCPeerConnection !== "undefined") {
-              // Autoplay refused (e.g. iOS Low Power Mode) — WebRTC is
-              // still allowed to autoplay, so switch to it now
-              mseAutoplayRefused = true;
-              fail();
-              return;
-            }
-            // No fallback: keep the stream; the next tap starts it
-            autoplayBlocked = true;
-            if (handshakeDone) armTimeout(AUTOPLAY_BLOCKED_TIMEOUT);
-          });
-
-          // Buffer management, stall watchdog, playback rate catchup
-          let lastPos = -1;
-          let lastProgressAt = Date.now();
-          this.trimTimer = setInterval(() => {
-            if (gen !== this.gen || !sourceBuffer) return;
-
-            const now = Date.now();
-            if (video.paused || video.currentTime !== lastPos) {
-              lastPos = video.currentTime;
-              lastProgressAt = now;
-            } else if (this.live && now - lastProgressAt > STALL_TIMEOUT_MS) {
-              this.onDrop(gen);
-              return;
-            }
-
-            try {
-              trim(sourceBuffer);
-
-              const liveEdge = liveEdgeOf(video);
-              if (liveEdge === null || video.paused) return;
-              const behind = liveEdge - video.currentTime;
-
-              if (behind > CATCHUP_SEEK) {
-                video.currentTime = liveEdge - 0.2;
-                video.playbackRate = RATE_NORMAL;
-              } else if (isWebKit) {
-                // Safari doesn't handle variable playback rate well — seek instead
-                if (behind > CATCHUP_HIGH) video.currentTime = liveEdge - 0.2;
-              } else if (behind > CATCHUP_HIGH) {
-                video.playbackRate = RATE_AGGRESSIVE;
-              } else if (behind > CATCHUP_THRESHOLD) {
-                video.playbackRate = RATE_GENTLE;
+            for (const unit of splitter.push(new Uint8Array(event.data))) {
+              if (gotInit) {
+                enqueue(unit);
               } else {
-                video.playbackRate = RATE_NORMAL;
+                gotInit = true;
+                onInit(unit);
               }
-            } catch {
-              /* ignore */
             }
-          }, BUFFER_TRIM_INTERVAL);
+          } catch {
+            fail();
+          }
+        };
+        ws.onerror = () => {
+          if (!stale()) fail();
+        };
+        ws.onclose = () => {
+          if (stale()) return;
+          broken();
+        };
+      };
+
+      void opened.then(() => {
+        if (stale()) return;
+        if (!feed) return openSocket();
+        const sink: FeedSink = {
+          onInit: (mime, init) => {
+            if (stale()) return;
+            if (MS.isTypeSupported(mime) && begin(mime)) return onInit(init);
+            // This browser can't play what the relay carries (an audio codec,
+            // usually) — go2rtc can pick another one for it
+            feed.detach(sink);
+            openSocket();
+          },
+          onFragment: (data) => {
+            if (stale()) feed.detach(sink);
+            else enqueue(data);
+          },
+          onEnd: () => {
+            if (!stale()) broken();
+          },
+        };
+        feed.attach(sink);
+      });
+
+      video.onplaying = () => {
+        if (stale() || takeover) return;
+        finish(true);
+        this.markLive(gen, "mse");
+      };
+
+      // Asked for before there is any data, so a refusal comes right away
+      video.play().catch((err: unknown) => {
+        if (stale() || (err as Error)?.name !== "NotAllowedError") return;
+        if (takeover || typeof RTCPeerConnection !== "undefined") {
+          // Autoplay refused (e.g. iOS Low Power Mode) — the canvas isn't
+          // subject to that, and WebRTC is still allowed to autoplay
+          mseAutoplayRefused = true;
+          fail();
+          return;
+        }
+        // No fallback: keep the stream; the next tap starts it
+        autoplayBlocked = true;
+        if (handshakeDone) armTimeout(AUTOPLAY_BLOCKED_TIMEOUT);
+      });
+
+      // Buffer management, stall watchdog, playback rate catchup
+      let lastPos = -1;
+      let lastProgressAt = Date.now();
+      this.trimTimer = setInterval(() => {
+        if (stale() || !sourceBuffer) return;
+
+        const now = Date.now();
+        if (video.paused || video.currentTime !== lastPos) {
+          lastPos = video.currentTime;
+          lastProgressAt = now;
+        } else if (now - lastProgressAt > STALL_TIMEOUT_MS && (showing() || takeover)) {
+          return broken();
+        }
+
+        try {
+          trim(sourceBuffer);
+
+          const liveEdge = liveEdgeOf(video);
+          if (liveEdge === null || video.paused) return;
+          const behind = liveEdge - video.currentTime;
+
+          if (behind > CATCHUP_SEEK) {
+            video.currentTime = liveEdge - 0.2;
+            video.playbackRate = RATE_NORMAL;
+          } else if (isWebKit) {
+            // Safari doesn't handle variable playback rate well — seek instead
+            if (behind > CATCHUP_HIGH) video.currentTime = liveEdge - 0.2;
+          } else if (behind > CATCHUP_HIGH) {
+            video.playbackRate = RATE_AGGRESSIVE;
+          } else if (behind > CATCHUP_THRESHOLD) {
+            video.playbackRate = RATE_GENTLE;
+          } else {
+            video.playbackRate = RATE_NORMAL;
+          }
+        } catch {
+          /* ignore */
+        }
+      }, BUFFER_TRIM_INTERVAL);
+    });
+  }
+
+  /** Paint the relay's video on the canvas over the video element. */
+  private connectCanvas(gen: number, feed: RelayFeed): Promise<boolean> {
+    return new Promise((resolve) => {
+      let painting = false;
+      const settle = (ok: boolean) => {
+        if (this.pendingFail === fail) this.pendingFail = null;
+        this.clearTimer("attemptTimer");
+        if (!ok && gen === this.gen) canvasFailed = true;
+        resolve(ok);
+      };
+      const fail = () => settle(false);
+      this.pendingFail = fail;
+      this.clearTimer("attemptTimer");
+      this.attemptTimer = setTimeout(fail, CANVAS_TIMEOUT);
+
+      const painter = new CanvasPlayer(
+        this.canvas,
+        () => {
+          if (gen !== this.gen) return;
+          painting = true;
+          settle(true);
+          this.markLive(gen, "canvas");
         },
-        { once: true },
+        (reason) => {
+          if (gen !== this.gen) return;
+          if (reason === "error" && ++decoderErrors >= MAX_DECODER_ERRORS) canvasFailed = true;
+          if (painting) this.onDrop(gen);
+          else fail();
+        },
       );
+      this.painter = painter;
+      feed.attach(painter);
+
+      this.paintTimer = setInterval(() => {
+        if (gen !== this.gen || !painting) return;
+        if (document.visibilityState === "hidden") return; // rAF is paused
+        if (Date.now() - painter.lastPaintAt > STALL_TIMEOUT_MS) this.onDrop(gen);
+      }, BUFFER_TRIM_INTERVAL);
     });
   }
 

@@ -10,10 +10,11 @@
  *             --away ms, come back
  *
  * A camera counts as live when its <video> is playing with currentTime
- * advancing. After first frame the grid is watched for --watch ms more;
+ * advancing, or its canvas (autoplay refused) keeps showing new pictures. After first frame the grid is watched for --watch ms more;
  * any camera whose video stops advancing for >2s in that window is
  * counted as a drop (the "loads, then fails" symptom). The mock's
- * socket counter shows how many MSE connections each load cost.
+ * socket counter shows how many MSE connections each load cost: 0 when the
+ * app's live relay served every camera.
  *
  * Usage:
  *   node scripts/stream-bench/bench.mjs [--base http://localhost:8080] \
@@ -72,17 +73,37 @@ async function measure(page, t0, expected) {
     async ({ t0, expected, timeout, watch }) => {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const feeds = () => [...document.querySelectorAll(".camera-feed-container")];
+      // Playback position: currentTime, or the number of different pictures
+      // seen so far when the camera is painted on a canvas
+      const probe = document.createElement("canvas");
+      probe.width = probe.height = 32;
+      const ctx = probe.getContext("2d", { willReadFrequently: true });
+      const painted = new Map();
+      const position = (feed, i) => {
+        const c = feed.querySelector("canvas");
+        if (c && c.style.display !== "none" && c.width > 0) {
+          ctx.drawImage(c, 0, 0, 32, 32);
+          const sum = ctx.getImageData(0, 0, 32, 32).data.reduce((h, v) => (h * 31 + v) | 0, 7);
+          const p = painted.get(i) ?? { sum, n: 0 };
+          if (p.sum !== sum) p.n++;
+          p.sum = sum;
+          painted.set(i, p);
+          return p.n;
+        }
+        const v = feed.querySelector("video");
+        return v && !v.paused && v.readyState >= 2 ? v.currentTime : null;
+      };
       const live = {};
       const last = new Map();
       const deadline = t0 + timeout;
       while (performance.now() < deadline) {
         feeds().forEach((feed, i) => {
           if (live[i] !== undefined) return;
-          const v = feed.querySelector("video");
-          if (!v) return;
+          const at = position(feed, i);
+          if (at === null) return;
           const prev = last.get(i);
-          last.set(i, v.currentTime);
-          if (!v.paused && v.readyState >= 2 && prev !== undefined && v.currentTime > prev) {
+          last.set(i, at);
+          if (prev !== undefined && at > prev) {
             live[i] = Math.round(performance.now() - t0);
           }
         });
@@ -98,8 +119,7 @@ async function measure(page, t0, expected) {
       while (performance.now() < watchEnd) {
         const now = performance.now();
         feeds().forEach((feed, i) => {
-          const v = feed.querySelector("video");
-          const t = v ? v.currentTime : -1;
+          const t = position(feed, i) ?? -1;
           if (!lastAdvance.has(i) || t !== lastTime.get(i)) lastAdvance.set(i, now);
           lastTime.set(i, t);
           if (now - lastAdvance.get(i) > 2000) drops.add(i);

@@ -107,7 +107,7 @@ export function acquireStream(slug: string, host: HTMLElement): StreamSession {
   const { session } = entry;
   // Moving the element synchronously (same task) keeps it playing —
   // browsers only pause media that stays detached from the document.
-  if (session.video.parentNode !== host) host.appendChild(session.video);
+  if (session.element.parentNode !== host) host.appendChild(session.element);
   session.resume();
   return session;
 }
@@ -121,8 +121,7 @@ export function releaseStream(session: StreamSession): void {
   entry.refs = Math.max(0, entry.refs - 1);
   if (entry.refs > 0) return;
 
-  const { video } = session;
-  video.muted = true;
+  session.video.muted = true;
   session.setFullscreen(false);
 
   if (document.visibilityState === "hidden") {
@@ -130,7 +129,7 @@ export function releaseStream(session: StreamSession): void {
     return;
   }
 
-  parking().appendChild(video);
+  parking().appendChild(session.element);
   entry.lingerTimer = setTimeout(() => {
     entry.lingerTimer = null;
     if (entry.refs === 0) destroyEntry(session.slug, entry);
