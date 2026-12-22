@@ -14,6 +14,8 @@
  * the RTSP server accepts connections but sends no valid video data.
  */
 
+import { getLiveRelay, syncLiveRelays } from "@/lib/live-relay";
+
 const GO2RTC_URL = process.env.FRIGATE_INTERNAL_URL || "http://frigate:1984";
 const SNAPSHOT_INTERVAL_MS = 10000;
 const CAMERA_REFRESH_INTERVAL_MS = 30000;
@@ -235,6 +237,10 @@ async function resetStream(slug: string): Promise<void> {
     } catch {
       // Can't check — just delete the main stream
     }
+
+    // The relay would otherwise hold on to the deleted stream and its
+    // camera connection
+    getLiveRelay(slug)?.reset();
 
     for (const param of streams) {
       await fetch(`${GO2RTC_URL}/api/streams?${param}`, {
@@ -470,6 +476,8 @@ async function refreshCameraList(): Promise<void> {
     });
     activeSlugs = cameras.map((c) => c.slug);
     globalForWarmer.__warmerSlugs = activeSlugs;
+    // Keep live video ready for every enabled camera (see live-relay.ts)
+    syncLiveRelays(activeSlugs);
 
     // Remove cached snapshots and health for cameras that no longer exist
     for (const key of snapshotCache.keys()) {

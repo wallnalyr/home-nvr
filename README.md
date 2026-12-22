@@ -4,7 +4,7 @@ A self-hosted network video recorder with live camera feeds, AI-powered object a
 
 ## Features
 
-- **Live Streaming** — MSE (fMP4 over WebSocket) with automatic WebRTC fallback, playback rate catchup, stall detection, and buffer management
+- **Live Streaming** — Every camera is kept ready on the server and is live a fraction of a second after you open it, with go2rtc MSE and WebRTC as fallbacks
 - **Object Detection** — Person, car, animal, package, and more via Frigate's AI models (CPU, Coral TPU, or NVIDIA TensorRT)
 - **Audio Detection** — Fire alarms, glass breaking, screams, barking, and other sounds via Frigate's YAMNet model, configurable per camera
 - **Continuous Recording** — Configurable retention per camera with hour-by-hour playback via HLS
@@ -62,7 +62,7 @@ The app will:
 2. Run database migrations
 3. Push camera config to Frigate
 4. Connect to MQTT for real-time event notifications
-5. Begin warming camera streams for instant live view
+5. Keep every camera's live video ready (see [Live view](#live-view))
 
 ### 3. Add cameras
 
@@ -122,6 +122,15 @@ Everything except the login page, the health check and the snapshot API (which h
 
 These rules are partly in the labels in `docker-compose.yml`. When you update, update the stack file together with the image. To check the result, open `https://<your app>/go2rtc/api/streams` in a private window: you should land on the login page.
 
+## Live view
+
+A video can only start at a keyframe, and go2rtc makes each new viewer wait for the camera's next one. So the app keeps one connection to go2rtc per enabled camera and remembers everything since that camera's last keyframe. Opening a camera gets that right away and carries on live (`src/lib/live-relay.ts`, served at `/api/live/<camera>`).
+
+- **Cost**: no decoding or re-encoding. Per camera, its own bitrate between the containers and one keyframe interval of video in memory (about 2 MB for 4 Mbps and a 4 s interval, 24 MB at most).
+- **In the browser**: the video goes live on a canvas first, which is quickest, and the normal video player takes over about a second later. Where the browser refuses to autoplay (iOS Low Power Mode), the canvas stays until you open the camera fullscreen, which also brings the sound.
+- **Fallback**: if the relay has nothing for a camera, the player connects to go2rtc directly, as before.
+- Use HTTPS with HTTP/2 (Traefik's default). Over plain HTTP, browsers allow only six connections, so only the first four cameras use the relay.
+
 ## Environment Variables
 
 | Variable | Required | Default | Description |
@@ -167,7 +176,7 @@ scripts/                # CLI utilities (VAPID key gen, password hashing)
 ## Camera Tips
 
 - **Hikvision**: Disable H.264+/Smart Codec in camera settings — it strips keyframes and breaks live streaming. Use standard H.264.
-- **I-frame interval**: Set equal to FPS (e.g., 15 for 15fps) for fast MSE startup.
+- **I-frame interval**: Set equal to FPS (e.g., 15 for 15fps). The phone has to decode everything since the last keyframe before it shows live, so a short interval opens faster, most of all on a slow connection.
 - **Sub streams**: Use a sub stream (e.g., 640x480) for detection and the main stream for recording to reduce CPU load.
 - **Passwords**: Hikvision silently truncates passwords to 16 characters.
 
