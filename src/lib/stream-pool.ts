@@ -95,7 +95,11 @@ export function peekStream(slug: string): StreamSession {
 }
 
 /** Start showing a camera's stream inside `host`. Pair with releaseStream. */
-export function acquireStream(slug: string, host: HTMLElement): StreamSession {
+export function acquireStream(
+  slug: string,
+  host: HTMLElement,
+  hasLight: boolean,
+): StreamSession {
   bindVisibility();
   peekStream(slug);
   const entry = pool.get(slug)!;
@@ -105,6 +109,7 @@ export function acquireStream(slug: string, host: HTMLElement): StreamSession {
     entry.lingerTimer = null;
   }
   const { session } = entry;
+  session.hasLight = hasLight;
   // Moving the element synchronously (same task) keeps it playing —
   // browsers only pause media that stays detached from the document.
   if (session.element.parentNode !== host) host.appendChild(session.element);

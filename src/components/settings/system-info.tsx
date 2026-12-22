@@ -6,6 +6,7 @@ import { useTheme } from "next-themes";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Cpu, HardDrive, Monitor, Wifi, Sun, Moon, Smartphone } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { LiveTimingsCard } from "@/components/settings/live-timings";
 
 function formatBytes(bytes: number) {
   const gb = bytes / (1024 * 1024 * 1024);
@@ -132,6 +133,8 @@ export function SystemInfo() {
           </div>
         </div>
       ))}
+
+      <LiveTimingsCard />
     </div>
   );
 }

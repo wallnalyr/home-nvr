@@ -3,11 +3,17 @@
  *
  * Video normally comes from the app server's live relay (relay-feed.ts),
  * which has everything since the last keyframe ready. It is live on a canvas
- * within a fraction of a second; then the video element, playing the same
- * data through MediaSource, takes over underneath. Where the browser refuses
- * to autoplay that (iOS Low Power Mode), the canvas simply stays until the
- * user taps. If the relay has nothing for this camera, go2rtc is used
- * directly: MSE, then WebRTC.
+ * within a fraction of a second; then the video element, playing through
+ * MediaSource, takes over underneath. Where the browser refuses to autoplay
+ * that (iOS Low Power Mode), the canvas simply stays until the user taps. If
+ * the relay has nothing for this camera, go2rtc is used directly: MSE, then
+ * WebRTC.
+ *
+ * Cameras with a sub stream start on that one, because on a phone network
+ * the size of the first keyframe decides how soon there is a picture. The
+ * full stream follows for cameras that are on the screen, one at a time, and
+ * replaces it once it keeps up with live. If the connection can't carry it,
+ * the light stream simply stays.
  *
  * The session is a plain object rather than React state so it can outlive
  * the component that displays it: the stream pool keeps it connected for a
@@ -29,6 +35,7 @@ import {
   trackTimescales,
   videoTrackId,
 } from "@/lib/fmp4";
+import { liveTimings, pageArrivedAt } from "@/lib/live-timings";
 import { RelayFeed, type FeedSink } from "@/lib/relay-feed";
 
 export type StreamStatus = "connecting" | "live" | "offline";
@@ -104,6 +111,35 @@ const STARTUP_BEHIND = 0.4;
 const STARTUP_SEEK_MS = 200;
 const STARTUP_SETTLED_MS = 1000;
 const LIVE_EDGE_MARGIN = 0.15;
+
+// A stream counts as live when what arrives is at most this old
+const LIVE_LAG_MS = 700;
+// ...or this old in fullscreen, where the sharper picture is worth more
+const LIVE_LAG_FULLSCREEN_MS = 1500;
+// Moving from the light to the full stream has to work out within this long
+// (it starts at the next keyframe). If not, the connection is too slow for
+// it, and no camera tries again for a while.
+const UPGRADE_TIMEOUT = 10000;
+const UPGRADE_PAUSE_MS = 60000;
+const UPGRADE_PAUSE_MAX_MS = 15 * 60000;
+// See what one full stream does to the connection before adding the next
+const UPGRADE_GAP_MS = 1500;
+// All cameras share one connection, so when it can't carry them they all fall
+// behind together. Half of them this far behind, for this long, means there is
+// no room: the newest full stream goes back to light, then the next one if
+// that wasn't enough.
+const CROWDED_CHECK_MS = 250;
+const CROWDED_LAG_MS = 900;
+const CROWDED_FOR_MS = 1000;
+const FALL_BACK_APART_MS = 3500;
+// Answers this quick mean the phone is on the home network, where nothing
+// has to wait for its turn or for the next keyframe
+const FAST_LINK_MS = 40;
+
+// Without light streams, several full ones starting together hold each other
+// up on a slow connection. The topmost camera goes first; the others follow
+// as soon as it is live, or after this long.
+const LEAD_TIMEOUT = 1500;
 
 // Media waiting for the SourceBuffer; more than this and it isn't keeping up
 const MAX_QUEUE_BYTES = 48 * 1024 * 1024;
@@ -202,6 +238,105 @@ function getSupportedCodecs(): string {
   return cachedCodecs;
 }
 
+// --- Who goes first (see LEAD_TIMEOUT) ---
+
+let lead: { session: StreamSession; done: Promise<void>; release: () => void } | null = null;
+
+function takeLead(session: StreamSession): Promise<void> {
+  if (lead && lead.session !== session) return lead.done;
+  if (!lead) {
+    let resolve = () => {};
+    const done = new Promise<void>((r) => (resolve = r));
+    const release = () => {
+      if (lead?.session === session) lead = null;
+      resolve();
+    };
+    lead = { session, done, release };
+    setTimeout(release, LEAD_TIMEOUT);
+  }
+  return Promise.resolve();
+}
+
+// --- Moving to full quality: one camera at a time, unless at home ---
+
+const sessions = new Set<StreamSession>();
+const upgradeQueue = new Set<StreamSession>();
+const upgraded = new Set<StreamSession>(); // on the full stream, oldest first
+let upgradesRunning = 0;
+let upgradesPausedUntil = 0;
+let upgradePause = UPGRADE_PAUSE_MS;
+let upgradeTimer: ReturnType<typeof setTimeout> | null = null;
+
+function runUpgradesIn(ms: number): void {
+  if (upgradeTimer) clearTimeout(upgradeTimer);
+  upgradeTimer = setTimeout(runUpgrades, ms);
+}
+
+/** The connection can't carry more: wait, longer each time it turns out so. */
+function pauseUpgrades(): void {
+  if (Date.now() < upgradesPausedUntil) return;
+  upgradesPausedUntil = Date.now() + upgradePause;
+  upgradePause = Math.min(upgradePause * 4, UPGRADE_PAUSE_MAX_MS);
+}
+
+/** Back after a while, maybe on another network: start over. */
+function forgetPause(): void {
+  upgradesPausedUntil = 0;
+  upgradePause = UPGRADE_PAUSE_MS;
+}
+
+function runUpgrades(): void {
+  const wait = upgradesPausedUntil - Date.now();
+  if (wait > 0) return runUpgradesIn(wait + 50);
+  for (const session of [...upgradeQueue]) {
+    if (!session.inView) continue;
+    if (upgradesRunning > 0 && !session.onFastLink) continue;
+    upgradeQueue.delete(session);
+    upgradesRunning++;
+    void session.upgrade().then((result) => {
+      upgradesRunning--;
+      if (result === "too-slow") {
+        upgradeQueue.add(session);
+        pauseUpgrades();
+      }
+      if (result === "done" && !session.onFastLink) runUpgradesIn(UPGRADE_GAP_MS);
+      else runUpgrades();
+    });
+  }
+}
+
+let crowdedTimer: ReturnType<typeof setInterval> | null = null;
+let crowdedSince: number | null = null;
+let fellBackAt = 0;
+
+/** Watch for the connection being overloaded while full streams are on it. */
+function watchForCrowding(): void {
+  crowdedTimer ??= setInterval(() => {
+    const now = Date.now();
+    const lags = [...sessions].map((s) => s.lagNow).filter((lag) => lag !== null);
+    const behind = lags.filter((lag) => lag > CROWDED_LAG_MS).length;
+    const hidden = document.visibilityState === "hidden";
+    if (hidden || behind === 0 || behind * 2 < lags.length) crowdedSince = null;
+    else crowdedSince ??= now;
+    if (upgradesRunning === 0 && upgraded.size === 0) {
+      clearInterval(crowdedTimer!);
+      crowdedTimer = null;
+      crowdedSince = null;
+      return;
+    }
+    if (crowdedSince === null || now - crowdedSince < CROWDED_FOR_MS) return;
+    if (now - fellBackAt < FALL_BACK_APART_MS) return;
+    fellBackAt = now;
+    pauseUpgrades();
+    const upgrading = [...sessions].filter((s) => s.cancelUpgrade());
+    // What the user is watching fullscreen goes last
+    const candidates = [...upgraded].reverse();
+    if (upgrading.length === 0) {
+      (candidates.find((s) => !s.isFullscreen) ?? candidates[0])?.fallBack();
+    }
+  }, CROWDED_CHECK_MS);
+}
+
 function liveEdgeOf(video: HTMLVideoElement): number | null {
   try {
     if (video.buffered.length === 0) return null;
@@ -216,7 +351,12 @@ export class StreamSession {
   /** What gets placed on the page: the video, with a canvas over it */
   readonly element: HTMLDivElement;
   readonly video: HTMLVideoElement;
-  private readonly canvas: HTMLCanvasElement;
+  private canvas: HTMLCanvasElement;
+  /** Whether the camera has a sub stream; set by whoever shows it */
+  hasLight = false;
+  /** On the screen, rather than scrolled away or parked */
+  inView = false;
+  private viewObserver: IntersectionObserver | null = null;
 
   private snapshot: StreamSnapshot = { status: "connecting", method: null };
   private listeners = new Set<() => void>();
@@ -231,9 +371,11 @@ export class StreamSession {
   private msUrl: string | null = null;
   private pc: RTCPeerConnection | null = null;
   private abort: AbortController | null = null;
-  private feed: RelayFeed | null = null;
+  private feed: RelayFeed | null = null; // what is on the screen
+  private nextFeed: RelayFeed | null = null; // the full stream, before it takes over
   private painter: CanvasPlayer | null = null;
   private takingOver = false;
+  private upgradeId = 0;
 
   private attemptTimer: ReturnType<typeof setTimeout> | null = null;
   private trimTimer: ReturnType<typeof setInterval> | null = null;
@@ -255,6 +397,7 @@ export class StreamSession {
 
   constructor(slug: string) {
     this.slug = slug;
+    sessions.add(this);
     const video = document.createElement("video");
     video.muted = true;
     video.defaultMuted = true;
@@ -266,11 +409,34 @@ export class StreamSession {
     const fill = { position: "absolute", inset: "0", width: "100%", height: "100%" };
     Object.assign(video.style, fill, { objectFit: "contain" });
     this.video = video;
-    this.canvas = document.createElement("canvas");
-    Object.assign(this.canvas.style, fill, { objectFit: "contain", display: "none" });
+    this.canvas = this.createCanvas();
     this.element = document.createElement("div");
     Object.assign(this.element.style, fill);
     this.element.append(video, this.canvas);
+
+    if (typeof IntersectionObserver !== "undefined") {
+      this.viewObserver = new IntersectionObserver(([entry]) => {
+        // A parked stream is technically visible, but only a few pixels wide
+        this.inView = entry.isIntersecting && entry.boundingClientRect.width > 50;
+        if (this.inView) runUpgrades();
+      });
+      this.viewObserver.observe(this.element);
+    } else {
+      this.inView = true;
+    }
+  }
+
+  private createCanvas(): HTMLCanvasElement {
+    const canvas = document.createElement("canvas");
+    Object.assign(canvas.style, {
+      position: "absolute",
+      inset: "0",
+      width: "100%",
+      height: "100%",
+      objectFit: "contain",
+      display: "none",
+    });
+    return canvas;
   }
 
   // --- External store (useSyncExternalStore) ---
@@ -288,6 +454,25 @@ export class StreamSession {
     if (this.snapshot.status === status && this.snapshot.method === method) return;
     this.snapshot = { status, method };
     for (const l of this.listeners) l();
+  }
+
+  get onFastLink(): boolean {
+    return (this.feed?.turnaround ?? Infinity) < FAST_LINK_MS;
+  }
+
+  private get liveLag(): number {
+    return this.fullscreen ? LIVE_LAG_FULLSCREEN_MS : LIVE_LAG_MS;
+  }
+
+  get isFullscreen(): boolean {
+    return this.fullscreen;
+  }
+
+  /** How far behind live what arrives is, in ms; null when not on a relay */
+  get lagNow(): number | null {
+    const { feed } = this;
+    if (!this.live || !feed || this.ws || this.pc) return null;
+    return Math.max(feed.lag, Date.now() - feed.lastDataAt);
   }
 
   get isLive(): boolean {
@@ -314,19 +499,47 @@ export class StreamSession {
 
   /**
    * Fullscreen starts with a tap, which lifts any autoplay refusal: hand
-   * over to the video element now, since only that has sound.
+   * over to the video element now, since only that has sound. The player has
+   * to be set up before this returns, or it no longer counts as tapped.
    */
   setFullscreen = (active: boolean): void => {
     this.fullscreen = active;
-    if (active && this.painter && !this.takingOver) void this.takeOver();
+    if (active && this.painter) {
+      if (this.nextFeed && mseAutoplayRefused) this.dropUpgrade();
+      if (this.takingOver) return; // on its way
+      upgradeQueue.delete(this);
+      // Not even one full stream fits: sound right away beats trying again
+      const full = Date.now() >= upgradesPausedUntil || upgraded.size > 0;
+      if (this.feed?.quality !== "light" || !full) return void this.takeOver();
+      // No room for another one: the camera being watched matters more
+      if (Date.now() < upgradesPausedUntil) for (const s of [...upgraded]) s.fallBack();
+      void this.upgrade(true);
+    } else if (!active && this.snapshot.method === "mse" && this.feed?.quality === "light") {
+      void this.backToCanvas(this.feed);
+    }
   };
+
+  /**
+   * The light stream had to play in the video element, for its sound. Free
+   * that again, so the full stream can come in behind the canvas later.
+   */
+  private async backToCanvas(feed: RelayFeed): Promise<void> {
+    const { gen } = this;
+    if (!canPlayOnCanvas() || canvasFailed) return;
+    if (!(await this.connectCanvas(gen, feed)) || gen !== this.gen) return;
+    this.releaseVideo();
+    upgradeQueue.add(this);
+    runUpgrades();
+  }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    sessions.delete(this);
     this.teardown();
     this.clearTimer("retryTimer");
     this.clearTimer("hiddenTeardownTimer");
+    this.viewObserver?.disconnect();
     this.element.remove();
     this.listeners.clear();
   }
@@ -419,6 +632,7 @@ export class StreamSession {
     if (this.live && hiddenFor < HIDDEN_TEARDOWN_GRACE_MS && !silent) {
       this.recover();
     } else if (this.live || this.idle || this.gaveUp) {
+      forgetPause();
       this.retry();
     }
     // else: an attempt is already in flight — let it finish
@@ -452,6 +666,9 @@ export class StreamSession {
     this.clearTimer("recoverTimer");
     this.clearTimer("takeoverTimer");
     this.takingOver = false;
+    upgradeQueue.delete(this);
+    upgraded.delete(this);
+    if (lead?.session === this) lead.release();
     if (this.ws) {
       this.ws.onopen = null;
       this.ws.onmessage = null;
@@ -464,9 +681,11 @@ export class StreamSession {
       }
       this.ws = null;
     }
+    this.closePainter();
     this.feed?.close();
     this.feed = null;
-    this.closePainter();
+    this.nextFeed?.close();
+    this.nextFeed = null;
     this.abort?.abort();
     this.abort = null;
     if (this.pc) {
@@ -486,6 +705,26 @@ export class StreamSession {
     if (this.painter) this.feed?.detach(this.painter);
     this.painter?.close();
     this.painter = null;
+  }
+
+  /**
+   * Leave the last picture up while reconnecting, instead of going black.
+   * The canvas has it already; from the video element it has to be copied.
+   */
+  private holdPicture(): void {
+    const { video, canvas } = this;
+    if (this.painter || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+    try {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext("2d")?.drawImage(video, 0, 0);
+      canvas.style.display = "block";
+    } catch {
+      /* no picture then */
+    }
+  }
+
+  private hidePicture(): void {
     this.canvas.style.display = "none";
   }
 
@@ -527,8 +766,13 @@ export class StreamSession {
     // While quietly retrying after giving up, keep showing offline until
     // something actually plays — no flicker back to "connecting".
     if (!this.gaveUp) this.setState("connecting", null);
+    liveTimings.ask(this.slug, performance.now(), pageArrivedAt());
 
-    const feed = new RelayFeed(this.slug);
+    if (!this.hasLight) {
+      await takeLead(this);
+      if (gen !== this.gen) return;
+    }
+    const feed = new RelayFeed(this.slug, { quality: "light" });
     this.feed = feed;
     const relayed = await feed.open();
     if (gen !== this.gen) return; // superseded while we waited
@@ -537,7 +781,16 @@ export class StreamSession {
       if (await this.connectCanvas(gen, feed)) {
         this.takeoverTimer = setTimeout(() => {
           this.takeoverTimer = null;
-          if (!mseAutoplayRefused && !this.takingOver) void this.takeOver();
+          if (this.takingOver || !this.painter) return;
+          if (feed.quality === "light" && this.fullscreen) {
+            // Reconnected while the user is watching it: get the sound back
+            void (Date.now() < upgradesPausedUntil ? this.takeOver() : this.upgrade(true));
+          } else if (feed.quality === "light") {
+            upgradeQueue.add(this);
+            runUpgrades();
+          } else if (!mseAutoplayRefused) {
+            void this.takeOver();
+          }
         }, TAKEOVER_DELAY);
         return;
       }
@@ -575,12 +828,55 @@ export class StreamSession {
     if (!ok) this.releaseVideo();
   }
 
+  /**
+   * Bring in the full stream behind the light one and swap once it is live:
+   * on the video element, or on another canvas where that may not autoplay.
+   * `fromTap` is the user opening this camera, so it starts at once instead
+   * of waiting for the next keyframe.
+   */
+  async upgrade(fromTap = false): Promise<"done" | "too-slow" | "gone"> {
+    const { gen } = this;
+    if (!this.painter || this.takingOver) return "gone";
+    this.takingOver = true;
+    const id = ++this.upgradeId;
+    const full = new RelayFeed(this.slug, { fromNext: !fromTap && !this.onFastLink });
+    this.nextFeed = full;
+    const opening = full.open();
+    const deadline = setTimeout(() => {
+      if (gen === this.gen && this.nextFeed === full) this.pendingFail?.();
+    }, UPGRADE_TIMEOUT);
+    watchForCrowding();
+
+    let ok = false;
+    if (!mseAutoplayRefused || fromTap) ok = await this.connectMSE(gen, full, opening);
+    if (!ok && gen === this.gen && mseAutoplayRefused && !fromTap && (await opening)) {
+      if (gen === this.gen && id === this.upgradeId) {
+        this.releaseVideo();
+        ok = await this.connectCanvas(gen, full);
+      }
+    }
+    clearTimeout(deadline);
+    if (gen !== this.gen || id !== this.upgradeId) return "gone";
+    this.takingOver = false;
+    if (ok) {
+      upgraded.add(this);
+      return "done";
+    }
+    this.releaseVideo();
+    full.close();
+    this.nextFeed = null;
+    // Opened by the user: the light stream has sound too, usually
+    if (fromTap || this.fullscreen) void this.takeOver();
+    return "too-slow";
+  }
+
   private scheduleRetry(): void {
     if (this.destroyed) return;
     this.clearTimer("retryTimer");
     let delay: number;
     if (this.retryCount >= MAX_RETRIES) {
       this.gaveUp = true;
+      this.hidePicture();
       this.setState("offline", null);
       delay = SLOW_RETRY_MS;
     } else {
@@ -597,22 +893,64 @@ export class StreamSession {
   /** A live stream dropped (socket closed, peer failed, repeated stalls). */
   private onDrop(gen: number): void {
     if (gen !== this.gen || !this.live) return;
+    // The full stream didn't last: give the light one a while
+    if (this.hasLight && this.feed?.quality === "full") pauseUpgrades();
+    this.holdPicture();
     this.teardown();
     this.setState("connecting");
     this.scheduleRetry();
+  }
+
+  /**
+   * Forget a move to the full stream that is under way, right now: one on a
+   * canvas can't bring sound, and a tap only counts until this returns.
+   */
+  private dropUpgrade(): void {
+    this.upgradeId++;
+    this.pendingFail?.();
+    this.nextFeed?.close();
+    this.nextFeed = null;
+    this.takingOver = false;
+  }
+
+  /** Give up on a move to the full stream that is under way. */
+  cancelUpgrade(): boolean {
+    if (!this.nextFeed) return false;
+    this.pendingFail?.();
+    return true;
+  }
+
+  /** Go back to the light stream because the full one can't keep up. */
+  fallBack(): void {
+    this.onDrop(this.gen);
   }
 
   private markLive(gen: number, method: StreamMethod): void {
     // "playing" fires again after every live-edge underflow — only the
     // first one per attempt is a transition
     if (gen !== this.gen) return;
+    if (lead?.session === this) lead.release();
     if (method === "canvas") {
       this.canvas.style.display = "block";
     } else {
       this.closePainter();
-      this.feed?.settle();
+      this.hidePicture();
     }
+    if (this.nextFeed) {
+      this.feed?.close();
+      this.feed = this.nextFeed;
+      this.nextFeed = null;
+    }
+    // Playing from go2rtc directly after all (see openSocket)
+    if (this.ws) this.feed?.close();
+    if (method !== "canvas") this.feed?.settle();
     this.setState("live", method);
+    liveTimings.live(
+      this.slug,
+      performance.now(),
+      this.ws || method === "webrtc" ? "full" : (this.feed?.quality ?? "full"),
+      Math.round(RelayFeed.totalBytes / 1024),
+    );
     if (this.live) return; // a takeover: it has been live all along
     this.live = true;
     this.gaveUp = false;
@@ -627,7 +965,11 @@ export class StreamSession {
    * Play through MediaSource, from the relay's feed or else straight from
    * go2rtc. During a takeover the canvas is what's live until this keeps up.
    */
-  private connectMSE(gen: number, feed: RelayFeed | null): Promise<boolean> {
+  private connectMSE(
+    gen: number,
+    feed: RelayFeed | null,
+    opening: Promise<boolean> = Promise.resolve(true),
+  ): Promise<boolean> {
     return new Promise((resolve) => {
       const video = this.video;
       const MS = getMediaSource();
@@ -753,6 +1095,10 @@ export class StreamSession {
           lastSeekAt = now;
           video.currentTime = edge - LIVE_EDGE_MARGIN;
         } else if (!video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+          if (takeover && !this.ws && feed && feed.lag > this.liveLag) {
+            keptUpSince = null; // at the end of the buffer, but not live yet
+            return;
+          }
           keptUpSince ??= now;
           if (takeover && !showing() && now - keptUpSince > TAKEOVER_SETTLED_MS) {
             finish(true);
@@ -837,9 +1183,9 @@ export class StreamSession {
         };
       };
 
-      void opened.then(() => {
+      void Promise.all([opened, opening]).then(([, relayed]) => {
         if (stale()) return;
-        if (!feed) return openSocket();
+        if (!feed || !relayed) return openSocket();
         const sink: FeedSink = {
           onInit: (mime, init) => {
             if (stale()) return;
@@ -922,27 +1268,45 @@ export class StreamSession {
     });
   }
 
-  /** Paint the relay's video on the canvas over the video element. */
+  /**
+   * Paint the relay's video on a canvas over the video element. If something
+   * is showing already, it is replaced once the canvas is live.
+   */
   private connectCanvas(gen: number, feed: RelayFeed): Promise<boolean> {
     return new Promise((resolve) => {
+      const replacing = this.live;
+      const canvas = replacing ? this.createCanvas() : this.canvas;
+      if (replacing) this.element.append(canvas);
       let painting = false;
       const settle = (ok: boolean) => {
         if (this.pendingFail === fail) this.pendingFail = null;
         this.clearTimer("attemptTimer");
-        if (!ok && gen === this.gen) canvasFailed = true;
+        if (!ok) {
+          painter.close();
+          feed.detach(painter);
+          if (replacing) canvas.remove();
+          else if (gen === this.gen) canvasFailed = true;
+        }
         resolve(ok);
       };
       const fail = () => settle(false);
       this.pendingFail = fail;
       this.clearTimer("attemptTimer");
-      this.attemptTimer = setTimeout(fail, CANVAS_TIMEOUT);
+      this.attemptTimer = setTimeout(fail, replacing ? UPGRADE_TIMEOUT : CANVAS_TIMEOUT);
 
       const painter = new CanvasPlayer(
-        this.canvas,
+        canvas,
         () => {
           if (gen !== this.gen) return;
           painting = true;
           settle(true);
+          if (replacing) {
+            this.closePainter();
+            this.canvas.remove();
+            this.canvas = canvas;
+          }
+          this.painter = painter;
+          this.watchPainter(gen);
           this.markLive(gen, "canvas");
         },
         (reason) => {
@@ -951,16 +1315,20 @@ export class StreamSession {
           if (painting) this.onDrop(gen);
           else fail();
         },
+        () => !replacing || feed.lag < this.liveLag,
       );
-      this.painter = painter;
+      if (!replacing) this.painter = painter;
       feed.attach(painter);
-
-      this.paintTimer = setInterval(() => {
-        if (gen !== this.gen || !painting) return;
-        if (document.visibilityState === "hidden") return; // rAF is paused
-        if (Date.now() - painter.lastPaintAt > STALL_TIMEOUT_MS) this.onDrop(gen);
-      }, BUFFER_TRIM_INTERVAL);
     });
+  }
+
+  /** Reconnect when the canvas stops getting new pictures. */
+  private watchPainter(gen: number): void {
+    this.paintTimer = setInterval(() => {
+      if (gen !== this.gen || !this.painter) return;
+      if (document.visibilityState === "hidden") return; // rAF is paused
+      if (Date.now() - this.painter.lastPaintAt > STALL_TIMEOUT_MS) this.onDrop(gen);
+    }, BUFFER_TRIM_INTERVAL);
   }
 
   private connectWebRTC(gen: number): Promise<boolean> {

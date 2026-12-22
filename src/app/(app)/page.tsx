@@ -30,7 +30,9 @@ export default async function LivePage() {
     };
   }) as Camera[];
 
-  const live = cameras.filter((cam) => cam.enabled).map((cam) => cam.slug);
+  const live = cameras
+    .filter((cam) => cam.enabled)
+    .map((cam) => ({ slug: cam.slug, light: !!cam.rtspSubUrl }));
   return (
     <>
       <script dangerouslySetInnerHTML={{ __html: earlyRequestScript(live) }} />

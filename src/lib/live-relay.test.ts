@@ -6,6 +6,8 @@ import {
   Fmp4Splitter,
   fragmentStartsWithKeyframe,
   fragmentTiming,
+  stampBox,
+  takeStamp,
   withDecodeTime,
 } from "./fmp4";
 import { LiveRelay, type LiveViewer } from "./live-relay";
@@ -203,6 +205,35 @@ describe("LiveRelay", () => {
     expect(got[0].key).toBe(true);
   });
 
+  it("starts at the next keyframe for a player that already shows something", async () => {
+    await setup();
+    for (const f of [video(0, true), video(1)]) go2rtc.send(f);
+    await tick();
+    const got = collect(relay.attach(true)!);
+    for (const f of [video(2), video(3, true), video(4)]) go2rtc.send(f);
+    await tick();
+    expect(got.map((f) => [f.time, f.key])).toEqual([
+      [0, true],
+      [6000, false],
+    ]);
+  });
+
+  it("stamps fragments with when they came in, before or after the viewer", async () => {
+    await setup();
+    go2rtc.send(video(0, true));
+    await tick(200);
+    const viewer = relay.attach()!;
+    go2rtc.send(video(1));
+    await tick();
+    const splitter = new Fmp4Splitter();
+    const stamps = [...splitter.push(await viewer.read().then((d) => d!))]
+      .map((u) => takeStamp(u).stamp)
+      .filter((s) => s !== null);
+    expect(stamps).toHaveLength(2);
+    expect(stamps[0]).toBeLessThan(1_000_000 - 150);
+    expect(stamps[1]).toBeGreaterThanOrEqual(1_000_000);
+  });
+
   it("ends its viewers when go2rtc drops, then reconnects", async () => {
     await setup();
     go2rtc.send(video(0, true));
@@ -238,6 +269,13 @@ describe("fMP4 helpers", () => {
 
   it("rejects data that isn't fMP4", () => {
     expect(() => new Fmp4Splitter().push(new Uint8Array(16))).toThrow();
+  });
+
+  it("takes a stamp off again, and leaves fragments without one alone", () => {
+    const bare = new Uint8Array(video(3, true));
+    const [unit] = new Fmp4Splitter().push(new Uint8Array(Buffer.concat([stampBox(1234), bare])));
+    expect(takeStamp(unit)).toEqual({ data: bare, stamp: 1234 });
+    expect(takeStamp(bare)).toEqual({ data: bare, stamp: null });
   });
 
   it("rewrites the decode time on a copy", () => {

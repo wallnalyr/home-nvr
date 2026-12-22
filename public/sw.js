@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 
-const CACHE_NAME = "camera-monitor-v3";
+const CACHE_NAME = "camera-monitor-v4";
 const STATIC_ASSETS = ["/", "/login"];
 
 // Tags that should be cleared on app open (not event notifications)
@@ -34,7 +34,7 @@ self.addEventListener("activate", (event) => {
   self.clients.claim();
 });
 
-// Fetch: network-first for API, cache-first for static
+// Fetch: cache-first for the app's versioned files, network-first for pages
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
 
@@ -43,6 +43,26 @@ self.addEventListener("fetch", (event) => {
 
   // Skip API and auth requests
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/go2rtc/")) {
+    return;
+  }
+
+  // The app's own scripts and styles never change under the same name, so take
+  // them from the cache without asking the server: opening the app then only
+  // waits for the page itself.
+  if (url.origin === self.location.origin && url.pathname.startsWith("/_next/static/")) {
+    event.respondWith(
+      caches.match(event.request).then(
+        (cached) =>
+          cached ||
+          fetch(event.request).then((response) => {
+            if (response.ok) {
+              const clone = response.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+            }
+            return response;
+          })
+      )
+    );
     return;
   }
 

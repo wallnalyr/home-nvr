@@ -17,7 +17,7 @@ const noopSubscribe = () => () => {};
  * connected, for a short while) on unmount, so returning to a page that
  * shows the same camera is instant.
  */
-export function useGo2rtcStream(slug: string) {
+export function useGo2rtcStream(slug: string, hasLight: boolean) {
   // Session lookup is render-safe (no connection, no refcount); the layout
   // effect below does the actual acquire. Null during SSR.
   const session = useMemo(
@@ -41,13 +41,13 @@ export function useGo2rtcStream(slug: string) {
   useLayoutEffect(() => {
     const host = hostRef.current;
     if (!session || !host) return;
-    const s = acquireStream(session.slug, host);
+    const s = acquireStream(session.slug, host, hasLight);
     videoRef.current = s.video;
     return () => {
       videoRef.current = null;
       releaseStream(s);
     };
-  }, [session]);
+  }, [session, hasLight]);
 
   const retry = useCallback(() => session?.retry(), [session]);
   const recover = useCallback(() => session?.recover(), [session]);

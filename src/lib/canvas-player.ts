@@ -42,10 +42,12 @@ export class CanvasPlayer implements FeedSink {
   lastPaintAt = 0;
 
   constructor(
-    private readonly canvas: HTMLCanvasElement,
+    readonly canvas: HTMLCanvasElement,
     private readonly onFirstPaint: () => void,
     /** Stopped for good: the stream ended, or the decoder can't play it */
     private readonly onStop: (reason: "ended" | "error") => void,
+    /** Holds painting back while false (video that isn't live yet) */
+    private readonly canShow: () => boolean = () => true,
   ) {}
 
   onInit(mime: string, init: Uint8Array<ArrayBuffer>): void {
@@ -106,7 +108,8 @@ export class CanvasPlayer implements FeedSink {
   }
 
   private onFrame(frame: VideoFrame): void {
-    if (this.closed || (this.decoder?.decodeQueueSize ?? 0) > CATCHING_UP_QUEUE) {
+    const catchingUp = (this.decoder?.decodeQueueSize ?? 0) > CATCHING_UP_QUEUE;
+    if (this.closed || catchingUp || (this.lastPaintAt === 0 && !this.canShow())) {
       return frame.close();
     }
     this.latest?.close();

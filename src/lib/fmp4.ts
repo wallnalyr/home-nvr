@@ -254,6 +254,34 @@ export function fragmentPayload(data: Bytes): Uint8Array | null {
   return new Uint8Array(view.buffer, view.byteOffset + mdat.start + 8, mdat.size - 8);
 }
 
+const STAMP_BYTES = 16;
+
+/**
+ * A 16-byte box the relay puts in front of every fragment, saying when the
+ * fragment came in from the camera (ms, on a clock that is only meaningful
+ * within one response). The player takes it off again; it is what lets it
+ * tell "caught up with live" from "still downloading what came before".
+ */
+export function stampBox(ms: number): Uint8Array {
+  const out = new Uint8Array(STAMP_BYTES);
+  const view = viewOf(out);
+  view.setUint32(0, STAMP_BYTES);
+  out.set([0x73, 0x6b, 0x69, 0x70], 4); // "skip"
+  view.setUint32(8, Math.max(0, Math.round(ms)));
+  return out;
+}
+
+/** The fragment without its stamp, and the stamp (null if it had none). */
+export function takeStamp(
+  unit: Uint8Array<ArrayBuffer>,
+): { data: Uint8Array<ArrayBuffer>; stamp: number | null } {
+  const view = viewOf(unit);
+  if (unit.length <= STAMP_BYTES || view.getUint32(4) !== 0x736b6970) {
+    return { data: unit, stamp: null };
+  }
+  return { data: unit.subarray(STAMP_BYTES), stamp: view.getUint32(8) };
+}
+
 /**
  * Cuts a byte stream back into init segments (ftyp+moov) and fragments
  * (moof+mdat), however the bytes were chunked in transit.

@@ -1,0 +1,119 @@
+/**
+ * How long live view took to open on this device, step by step. Kept in the
+ * browser only (Settings → System shows it), without camera names, so it can
+ * be read out or screenshotted when live view feels slow.
+ */
+
+export interface LiveOpening {
+  /** When (ms epoch) */
+  at: number;
+  /** The app was opened, or live view came back in an app already running */
+  kind: "open" | "return";
+  /** All of these are ms from the start of the opening */
+  page: number | null; // the page itself started to arrive
+  app: number; // the player was ready to ask for video
+  live: number[]; // each camera's first moving picture, in the order they came
+  full: number[]; // each camera's switch to full quality
+  /** Cameras that were opened, and how many started on the light stream */
+  cameras: number;
+  light: number;
+  /** Video received by the time of the first live picture (app openings only) */
+  kb: number | null;
+}
+
+const KEY = "live-timings";
+const KEEP = 10;
+// Streams starting this close together belong to the same opening
+const SAME_OPENING_MS = 1500;
+// Anything later than this isn't the opening anymore
+const OPENING_MAX_MS = 30000;
+
+/** Collects one opening after another; separate from the storage for tests. */
+export class LiveTimings {
+  private current: LiveOpening | null = null;
+  private startedAt = 0;
+  private lastAskAt = 0;
+  private waiting = new Set<string>();
+  private counted = new Set<string>();
+  private toFull = new Set<string>();
+  private loaded = false;
+
+  constructor(private readonly save: (opening: LiveOpening) => void) {}
+
+  /**
+   * A camera starts connecting. `page` is when the page began to arrive, for
+   * the first opening after a page load that started in the foreground.
+   */
+  ask(slug: string, now: number, page: number | null): void {
+    if (!this.current || now - this.lastAskAt > SAME_OPENING_MS) {
+      const fresh = !this.loaded && page !== null;
+      this.loaded = true;
+      this.startedAt = fresh ? 0 : now;
+      this.waiting.clear();
+      this.counted.clear();
+      this.toFull.clear();
+      this.current = {
+        at: Date.now(),
+        kind: fresh ? "open" : "return",
+        page: fresh ? Math.round(page) : null,
+        app: Math.round(now - this.startedAt),
+        live: [],
+        full: [],
+        cameras: 0,
+        light: 0,
+        kb: null,
+      };
+    }
+    this.lastAskAt = now;
+    if (this.counted.has(slug)) return; // trying again
+    this.counted.add(slug);
+    this.waiting.add(slug);
+    this.current.cameras++;
+  }
+
+  /** A camera shows moving video, at the given quality. */
+  live(slug: string, now: number, quality: "light" | "full", kb: number): void {
+    const { current } = this;
+    const ms = Math.round(now - this.startedAt);
+    if (!current || ms > OPENING_MAX_MS) return;
+    if (this.waiting.delete(slug)) {
+      current.live.push(ms);
+      if (current.kind === "open") current.kb ??= kb;
+      if (quality === "light") {
+        current.light++;
+        this.toFull.add(slug);
+      } else {
+        current.full.push(ms);
+      }
+    } else if (quality === "full" && this.toFull.delete(slug)) {
+      current.full.push(ms);
+    } else {
+      return;
+    }
+    this.save(current);
+  }
+}
+
+export function readLiveTimings(): LiveOpening[] {
+  try {
+    const list = JSON.parse(localStorage.getItem(KEY) ?? "[]");
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+export const liveTimings = new LiveTimings((opening) => {
+  try {
+    const others = readLiveTimings().filter((o) => o.at !== opening.at);
+    localStorage.setItem(KEY, JSON.stringify([opening, ...others].slice(0, KEEP)));
+  } catch {
+    /* storage is off or full: no timings then */
+  }
+});
+
+/** When the page began to arrive, unless it was opened in the background. */
+export function pageArrivedAt(): number | null {
+  const [nav] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
+  return nav && document.visibilityState === "visible" ? nav.responseStart : null;
+}
