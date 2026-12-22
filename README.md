@@ -106,11 +106,21 @@ Deploy as a stack in Portainer. Set environment variables in the Portainer UI �
 
 | Port | Protocol | Purpose |
 |------|----------|---------|
-| 8554 | TCP | RTSP restream (Frigate) |
+| 8554 | TCP | RTSP restream (Frigate). Has no login, so it is only open on the server itself unless you set `RTSP_BIND=0.0.0.0` |
 | 8555 | TCP/UDP | WebRTC media (go2rtc) — required for iOS live view |
 | 3000 | TCP | App (internal, routed through Traefik) |
 
-The go2rtc WebSocket is routed through Traefik at the `/go2rtc/` path prefix. `NEXT_PUBLIC_APP_URL` must be set so go2rtc advertises the correct WebRTC ICE candidates.
+The go2rtc WebSocket is routed through Traefik at `/go2rtc/api/ws`. `NEXT_PUBLIC_APP_URL` must be set so go2rtc advertises the correct WebRTC ICE candidates.
+
+### What needs a login
+
+Everything except the login page, the health check and the snapshot API (which has its own key).
+
+- **Live video**: go2rtc has no login of its own, so Traefik asks the app (`/api/auth/stream`) before it opens a live-video connection. Nothing else of go2rtc is reachable through the proxy. Traefik finds the app under the name `home-nvr-app` on the `traefik-proxy` network, so it has to run on that network too.
+- **Health check**: `/api/system/health` answers `{"status":"ok"}` for Docker and uptime monitors. The details need a login.
+- **Camera addresses and passwords** are only sent to the camera edit page.
+
+These rules are partly in the labels in `docker-compose.yml`. When you update, update the stack file together with the image. To check the result, open `https://<your app>/go2rtc/api/streams` in a private window: you should land on the login page.
 
 ## Live view
 
@@ -136,6 +146,7 @@ A video can only start at a keyframe, and go2rtc makes each new viewer wait for 
 | `ADMIN_PASSWORD_HASH` | No | — | Pre-hashed password (bypasses `ADMIN_PASSWORD`) |
 | `DATABASE_URL` | No | `file:./data/camera-monitor.db` | SQLite database path |
 | `FRIGATE_URL` | No | `http://frigate:5000` | Frigate API URL |
+| `RTSP_BIND` | No | `127.0.0.1` | Address the RTSP restream (port 8554) listens on |
 | `MQTT_URL` | No | `mqtt://mqtt:1883` | MQTT broker URL |
 
 ## Project Structure

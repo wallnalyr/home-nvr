@@ -1,4 +1,6 @@
 import { NextResponse } from "next/server";
+import { getAuthPayload } from "@/lib/auth";
+import { redactCredentials } from "@/lib/redact";
 
 const FRIGATE_URL = process.env.FRIGATE_URL || "http://frigate:5000";
 const GO2RTC_URL = process.env.FRIGATE_INTERNAL_URL || "http://frigate:1984";
@@ -34,7 +36,16 @@ async function checkService(
   }
 }
 
+/**
+ * Public so Docker and uptime monitors can call it, but without a login it
+ * only says that the app is answering. Everything else needs a session, and
+ * camera addresses and logins are never included.
+ */
 export async function GET() {
+  if (!(await getAuthPayload())) {
+    return NextResponse.json({ status: "ok" });
+  }
+
   const [frigateVersion, frigateConfig, go2rtcStreams] = await Promise.all([
     checkService(`${FRIGATE_URL}/api/version`),
     checkService(`${FRIGATE_URL}/api/config`),
@@ -67,7 +78,10 @@ export async function GET() {
   // Extract go2rtc stream names for comparison
   let go2rtcStreamNames: string[] = [];
   if (go2rtcStreams.ok && go2rtcStreams.data && typeof go2rtcStreams.data === "object") {
-    go2rtcStreamNames = Object.keys(go2rtcStreams.data as Record<string, unknown>);
+    // A stream opened by URL is named after that URL
+    go2rtcStreamNames = Object.keys(
+      go2rtcStreams.data as Record<string, unknown>,
+    ).map(redactCredentials);
   }
 
   // Test fetching a frame from go2rtc for each DB camera
@@ -148,9 +162,15 @@ export async function GET() {
       },
       go2rtc: {
         url: GO2RTC_URL,
-        streams: go2rtcStreams,
+        // Names only (see go2rtcStreamNames): the raw list holds each
+        // camera's address and login
+        streams: {
+          ok: go2rtcStreams.ok,
+          status: go2rtcStreams.status,
+          error: go2rtcStreams.error,
+        },
       },
-      mqtt: mqttStatus,
+      mqtt: { ...mqttStatus, url: redactCredentials(mqttStatus.url) },
       push: pushStatus,
     },
     app: {

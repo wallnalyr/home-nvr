@@ -1,3 +1,5 @@
+import { redactCredentials } from "@/lib/redact";
+
 const FRIGATE_URL = process.env.FRIGATE_URL || "http://frigate:5000";
 
 interface FrigateRequestOptions {
@@ -97,9 +99,7 @@ export async function saveFrigateConfig(configYaml: string) {
     // Frigate's validation errors can echo config context, including camera
     // RTSP URLs with credentials — redact and bound the body before it
     // travels into thrown errors and API responses (configWarning).
-    // Greedy to the LAST @ in the token so passwords containing '/', '@',
-    // or quotes are over-redacted rather than leaked.
-    let body = raw.replace(/rtsps?:\/\/\S*@/gi, "rtsp://***@");
+    let body = redactCredentials(raw);
     // Belt and suspenders: strip the exact credential substrings from the
     // config we just pushed, in case an error echoes them outside a URL.
     for (const match of configYaml.matchAll(/rtsps?:\/\/(\S*)@/gi)) {

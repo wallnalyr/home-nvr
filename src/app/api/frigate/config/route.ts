@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getFrigateConfig } from "@/lib/frigate-client";
+import { redactCredentials, redactDeep } from "@/lib/redact";
 import {
   generateFrigateConfig,
   regenerateFrigateConfig,
@@ -8,7 +9,7 @@ import {
 export async function GET() {
   try {
     const config = await getFrigateConfig();
-    return NextResponse.json(config);
+    return NextResponse.json(redactDeep(config));
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Failed to fetch config";
@@ -25,7 +26,10 @@ export async function POST() {
     await regenerateFrigateConfig();
     // Preview only — its failure must not misreport the successful push
     const configYaml = await generateFrigateConfig().catch(() => null);
-    return NextResponse.json({ pushed: true, configYaml });
+    return NextResponse.json({
+      pushed: true,
+      configYaml: configYaml && redactCredentials(configYaml),
+    });
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Failed to push config";

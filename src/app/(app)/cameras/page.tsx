@@ -33,7 +33,7 @@ export default function CamerasPage() {
     { refreshInterval: 60000, revalidateOnFocus: true },
   );
   const drift = health?.configDrift;
-  const { cameras, mutate } = useCameras();
+  const { cameras, mutate } = useCameras({ withConnection: true });
   const [addingCamera, setAddingCamera] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [deleteCamera, setDeleteCamera] = useState<Camera | null>(null);

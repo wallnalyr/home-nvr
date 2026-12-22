@@ -7,6 +7,9 @@ const nextConfig: NextConfig = {
   experimental: {
     cpus: Math.min(4, os.cpus().length),
   },
+  // The app serves no images that need resizing. This also turns off the
+  // /_next/image endpoint, which would fetch app URLs on a visitor's behalf.
+  images: { unoptimized: true },
   serverExternalPackages: ["web-push", "mqtt"],
   async headers() {
     return [

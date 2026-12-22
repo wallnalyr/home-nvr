@@ -4,9 +4,16 @@ import useSWR from "swr";
 import { authFetcher } from "@/lib/fetcher";
 import type { Camera } from "@/types/camera";
 
-export function useCameras(options?: { fallbackData?: Camera[] }) {
+/**
+ * `withConnection` also loads each camera's RTSP URLs. Only the camera edit
+ * form needs them.
+ */
+export function useCameras(options?: {
+  fallbackData?: Camera[];
+  withConnection?: boolean;
+}) {
   const { data, error, isLoading, mutate } = useSWR<Camera[]>(
-    "/api/cameras",
+    options?.withConnection ? "/api/cameras?connection=1" : "/api/cameras",
     authFetcher,
     {
       refreshInterval: 30000,
