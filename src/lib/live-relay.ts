@@ -44,6 +44,8 @@ const MAX_GOP_BYTES = 24 * 1024 * 1024;
 // go2rtc keeps the socket open while it retries a lost camera, so silence
 // is the only sign. Reconnecting also picks up changed stream parameters.
 const SILENCE_MS = 10000;
+// Times a minute that viewers are sent back for a corrected description
+const MAX_CORRECTIONS = 2;
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 5000;
 
@@ -211,6 +213,7 @@ export class LiveRelay {
   private init: Uint8Array | null = null;
   /** The newest SPS/PPS/VPS units seen in the video itself */
   private sets: Uint8Array[] = [];
+  private corrections: number[] = [];
   private videoTrack: number | null = null;
   private scales = new Map<number, number>();
 
@@ -369,7 +372,11 @@ export class LiveRelay {
     if (!corrected) return;
     this.init = corrected.init;
     this.mime = this.mime?.replace(/(?:avc1|hvc1|hev1)[^",\s]*/, corrected.codec) ?? null;
-    // Whoever is watching was told otherwise: have them come back
+    // Whoever is watching was told otherwise: have them come back. Not over
+    // and over though, should a camera keep changing its mind.
+    const now = Date.now();
+    this.corrections = [...this.corrections.filter((at) => now - at < 60_000), now];
+    if (this.corrections.length > MAX_CORRECTIONS) return;
     for (const viewer of [...this.viewers]) viewer.end();
     this.viewers.clear();
   }
