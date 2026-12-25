@@ -9,7 +9,9 @@
 
 import {
   Fmp4Splitter,
+  avcCodec,
   fragmentStartsWithKeyframe,
+  isInit,
   takeStamp,
   videoDescription,
   videoTrackId,
@@ -136,6 +138,8 @@ export class RelayFeed {
   private mime = "";
   private init: Uint8Array<ArrayBuffer> | null = null;
   private onDescribed: () => void = () => {};
+  private onFirstVideo: () => void = () => {};
+  hasVideo = false;
   private readonly whenDescribed = new Promise<void>((r) => (this.onDescribed = r));
   /** What kind of video this is (see playable.ts), once it is known */
   stream: string | null = null;
@@ -207,6 +211,9 @@ export class RelayFeed {
     }
   }
 
+  /** Resolves once the first video is in: a feed `fromNext` can take a while. */
+  readonly firstVideo = new Promise<void>((r) => (this.onFirstVideo = r));
+
   /** What kind of video comes; null if it ended before saying so. */
   async described(): Promise<string | null> {
     await this.whenDescribed;
@@ -269,13 +276,21 @@ export class RelayFeed {
     if (stamp !== null) {
       this.lag = performance.now() - this.answeredAt - (stamp - STAMP_AT_ATTACH);
     }
-    if (!this.init) {
+    if (!this.init || isInit(unit)) {
+      // Not only at the start: some cameras change their parameters as they go
       this.init = unit;
+      this.recent &&= [];
       this.track = videoTrackId(unit);
+      const codec = avcCodec(unit);
+      if (codec) this.mime = this.mime.replace(/avc1[^",\s]*/, codec);
       this.stream = streamId(this.mime, videoDescription(unit));
       this.onDescribed();
       for (const sink of [...this.sinks]) sink.onInit(this.mime, unit);
       return;
+    }
+    if (!this.hasVideo && this.track !== null && fragmentStartsWithKeyframe(unit, this.track) !== null) {
+      this.hasVideo = true;
+      this.onFirstVideo();
     }
     if (this.recent) {
       if (this.track !== null && fragmentStartsWithKeyframe(unit, this.track)) this.recent = [];

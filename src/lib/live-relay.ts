@@ -44,8 +44,6 @@ const MAX_GOP_BYTES = 24 * 1024 * 1024;
 // go2rtc keeps the socket open while it retries a lost camera, so silence
 // is the only sign. Reconnecting also picks up changed stream parameters.
 const SILENCE_MS = 10000;
-// Times a minute that viewers are sent back for a corrected description
-const MAX_CORRECTIONS = 2;
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 5000;
 
@@ -73,9 +71,10 @@ interface Fragment {
 
 /** One viewer's position in the stream. The network side pulls from it. */
 export class LiveViewer {
-  private queue: { fragment: Fragment; restart: boolean }[] = [];
+  private queue: { fragment: Fragment; restart: boolean; init: Uint8Array | null }[] = [];
   private queuedBytes = 0;
   private waitForKey = true;
+  private newInit: Uint8Array | null = null;
   private ended = false;
   private wake: (() => void) | null = null;
 
@@ -89,7 +88,7 @@ export class LiveViewer {
   private lastVideoEnd = 0;
 
   constructor(
-    readonly mime: string,
+    public mime: string,
     private init: Uint8Array | null,
     private readonly videoTrack: number,
     private readonly scales: Map<number, number>,
@@ -100,19 +99,32 @@ export class LiveViewer {
   push(fragment: Fragment): void {
     if (this.ended) return;
     if (fragment.key && (this.waitForKey || this.lag(fragment) > MAX_LAG_SECONDS)) {
-      this.queue = [];
-      this.queuedBytes = 0;
+      this.skipQueue();
       this.waitForKey = false;
       this.enqueue(fragment, true);
     } else if (!this.waitForKey) {
       this.enqueue(fragment, false);
       if (this.queuedBytes > VIEWER_MAX_BYTES) {
-        this.queue = [];
-        this.queuedBytes = 0;
+        this.skipQueue();
         this.waitForKey = true;
       }
     }
     this.wakeUp();
+  }
+
+  /**
+   * Relay side: what comes from the next keyframe on needs another
+   * description. Older video still waiting goes out before it.
+   */
+  describe(init: Uint8Array, mime: string): void {
+    if (this.init) {
+      this.init = init; // nothing sent yet
+      this.mime = mime;
+      this.skipQueue();
+      this.waitForKey = true;
+    } else {
+      this.newInit = init;
+    }
   }
 
   /** Relay side: the camera connection is gone. */
@@ -135,10 +147,14 @@ export class LiveViewer {
       this.init = null;
     }
     while (this.queue.length > 0 && bytes < CHUNK_BYTES) {
-      const { fragment, restart } = this.queue.shift()!;
+      const { fragment, restart, init } = this.queue.shift()!;
       this.queuedBytes -= fragment.data.length;
       const data = this.retime(fragment, restart);
       if (!data) continue;
+      if (init) {
+        parts.push(init);
+        bytes += init.length;
+      }
       const stamp = stampBox(STAMP_AT_ATTACH + fragment.arrivedAt - this.attachedAt);
       parts.push(stamp, data);
       bytes += stamp.length + data.length;
@@ -159,8 +175,16 @@ export class LiveViewer {
     this.onClose(this);
   }
 
+  private skipQueue(): void {
+    this.newInit ??= this.queue.findLast((q) => q.init)?.init ?? null;
+    this.queue = [];
+    this.queuedBytes = 0;
+  }
+
   private enqueue(fragment: Fragment, restart: boolean): void {
-    this.queue.push({ fragment, restart });
+    const init = fragment.key ? this.newInit : null;
+    if (init) this.newInit = null;
+    this.queue.push({ fragment, restart, init });
     this.queuedBytes += fragment.data.length;
   }
 
@@ -213,7 +237,9 @@ export class LiveRelay {
   private init: Uint8Array | null = null;
   /** The newest SPS/PPS/VPS units seen in the video itself */
   private sets: Uint8Array[] = [];
-  private corrections: number[] = [];
+  /** Time between the last two keyframes, in seconds */
+  private keyEvery: number | null = null;
+  private lastKeyTime: number | null = null;
   private videoTrack: number | null = null;
   private scales = new Map<number, number>();
 
@@ -241,6 +267,7 @@ export class LiveRelay {
 
   get stats() {
     return {
+      keyEvery: this.keyEvery,
       ready: this.ready,
       codec: this.mime && (/avc1/.test(this.mime) ? "H.264" : /hvc1|hev1/.test(this.mime) ? "H.265" : null),
       viewers: this.viewers.size,
@@ -353,6 +380,9 @@ export class LiveRelay {
 
     if (fragment.key) {
       this.checkInit();
+      const at = timing.decodeTime / (this.scales.get(timing.track) ?? 90000);
+      if (this.lastKeyTime !== null && at > this.lastKeyTime) this.keyEvery = at - this.lastKeyTime;
+      this.lastKeyTime = at;
       this.gop = [fragment];
       this.gopBytes = data.length;
     } else if (this.gop.length > 0) {
@@ -372,13 +402,8 @@ export class LiveRelay {
     if (!corrected) return;
     this.init = corrected.init;
     this.mime = this.mime?.replace(/(?:avc1|hvc1|hev1)[^",\s]*/, corrected.codec) ?? null;
-    // Whoever is watching was told otherwise: have them come back. Not over
-    // and over though, should a camera keep changing its mind.
-    const now = Date.now();
-    this.corrections = [...this.corrections.filter((at) => now - at < 60_000), now];
-    if (this.corrections.length > MAX_CORRECTIONS) return;
-    for (const viewer of [...this.viewers]) viewer.end();
-    this.viewers.clear();
+    // Whoever is watching gets it right before the keyframe it is for
+    for (const viewer of this.viewers) viewer.describe(corrected.init, this.mime!);
   }
 
   private fail(): void {
@@ -414,6 +439,7 @@ export class LiveRelay {
     this.mime = null;
     this.init = null;
     this.sets = [];
+    this.lastKeyTime = null;
     this.videoTrack = null;
     this.gop = [];
     this.gopBytes = 0;

@@ -35,6 +35,29 @@ export function lookAt(source: CanvasImageSource): "picture" | "flat" | "none" {
   }
 }
 
+/** How much the brightness varies over the picture; null if it can't be read. */
+export function contrastOf(source: CanvasImageSource): number | null {
+  try {
+    if (lookAt(source) === "none" || !probe) return null;
+    return spread(probe.getImageData(0, 0, W, H).data);
+  } catch {
+    return null;
+  }
+}
+
+/** Standard deviation of the brightness of RGBA pixels; exported for tests. */
+export function spread(pixels: ArrayLike<number>): number {
+  let sum = 0;
+  let squares = 0;
+  const n = pixels.length / 4;
+  for (let i = 0; i < pixels.length; i += 4) {
+    const y = 0.3 * pixels[i] + 0.59 * pixels[i + 1] + 0.11 * pixels[i + 2];
+    sum += y;
+    squares += y * y;
+  }
+  return Math.sqrt(Math.max(0, squares / n - (sum / n) ** 2));
+}
+
 /** The verdict on RGBA pixels; exported for tests. */
 export function judge(pixels: ArrayLike<number>): "picture" | "flat" | "none" {
   let opaque = false;

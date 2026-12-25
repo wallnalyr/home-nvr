@@ -212,7 +212,7 @@ function configBox(view: DataView): { path: number[]; box: Box } | null {
 }
 
 /** The NAL units of a sample (4-byte lengths, as go2rtc writes them). */
-function nalUnits(sample: Uint8Array): Uint8Array[] {
+export function nalUnits(sample: Uint8Array): Uint8Array[] {
   const out: Uint8Array[] = [];
   const view = viewOf(sample);
   for (let off = 0; off + 4 < sample.length; ) {
@@ -243,6 +243,35 @@ const includes = (data: Uint8Array, part: Uint8Array) => {
   return false;
 };
 
+/** The SPS and PPS units in an avcC record. */
+export function avcSets(record: Uint8Array): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  let off = 5;
+  for (const mask of [0x1f, 0xff]) {
+    for (let n = record[off++] & mask; n > 0; n--) {
+      const size = (record[off] << 8) | record[off + 1];
+      out.push(record.subarray(off + 2, off + 2 + size));
+      off += 2 + size;
+    }
+  }
+  return out;
+}
+
+const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/** Two H.264 units that set the same thing: the later one counts. */
+function sameSlot(a: Uint8Array, b: Uint8Array): boolean {
+  if ((a[0] & 0x1f) !== (b[0] & 0x1f)) return false;
+  // Their id comes right after the profile and level (SPS) or first (PPS), as
+  // an exp-Golomb number: up to 6 it fits the first byte
+  const at = (a[0] & 0x1f) === 7 ? 4 : 1;
+  const id = (u: Uint8Array) => {
+    const zeros = Math.clz32(u[at] ?? 0) - 24;
+    return zeros > 3 ? u[at] * 256 + (u[at + 1] ?? 0) : u[at] >> (7 - 2 * zeros);
+  };
+  return id(a) === id(b);
+}
+
 /** An avcC record for these parameter sets, and the codec string. */
 function avcConfig(sps: Uint8Array[], pps: Uint8Array[]) {
   const [profile, compat, level] = sps[0].subarray(1, 4);
@@ -253,6 +282,19 @@ function avcConfig(sps: Uint8Array[], pps: Uint8Array[]) {
     ...pps.flatMap((s) => [u16(s.length), s]),
   ]);
   return { record, codec: `avc1.${hex2(profile)}${hex2(compat)}${hex2(level)}`.toUpperCase().replace("AVC", "avc") };
+}
+
+/** Whether a unit from Fmp4Splitter describes the stream, instead of carrying it. */
+export const isInit = (unit: Uint8Array): boolean => {
+  const type = String.fromCharCode(...unit.subarray(4, 8));
+  return type === "ftyp" || type === "moov";
+};
+
+/** What the description says the codec is, for H.264; null for others. */
+export function avcCodec(init: Uint8Array): string | null {
+  const box = configBox(viewOf(init))?.box;
+  if (box?.type !== "avcC") return null;
+  return "avc1." + [1, 2, 3].map((i) => hex2(init[box.start + 8 + i])).join("").toUpperCase();
 }
 
 /** An hvcC record: the old one with new parameter sets and their profile. */
@@ -328,14 +370,19 @@ export function correctInit(
     const sets = (avc ? [7, 8] : [32, 33, 34]).map((type): [number, Uint8Array[]] => {
       const different: Uint8Array[] = [];
       for (const u of units) {
-        if (typeOf(u) === type && !different.some((d) => d.length === u.length && includes(d, u))) {
-          different.push(u);
-        }
+        if (typeOf(u) !== type) continue;
+        const at = different.findIndex((d) => (avc ? sameSlot(d, u) : same(d, u)));
+        if (at < 0) different.push(u);
+        else different[at] = u;
       }
       return [type, different];
     });
     if (sets.some(([, list]) => list.length === 0 || list.length > 16)) return null;
-    if (sets.every(([, list]) => list.every((u) => includes(old, u)))) return null;
+    const known = avc ? avcSets(old) : [];
+    const right = sets.every(([, list]) =>
+      list.every((u) => includes(old, u) && !known.some((k) => sameSlot(k, u) && !same(k, u))),
+    );
+    if (right) return null;
 
     const { record, codec } = avc ? avcConfig(sets[0][1], sets[1][1]) : hevcConfig(old, sets);
     const out = concat([

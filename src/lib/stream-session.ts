@@ -131,6 +131,8 @@ const LIVE_LAG_FULLSCREEN_MS = 1500;
 // (it starts at the next keyframe). If not, the connection is too slow for
 // it, and no camera tries again for a while.
 const UPGRADE_TIMEOUT = 10000;
+// ...counted from that keyframe. Some cameras send few of them.
+const KEYFRAME_WAIT_MS = 30000;
 const UPGRADE_PAUSE_MS = 60000;
 const UPGRADE_PAUSE_MAX_MS = 15 * 60000;
 // See what one full stream does to the connection before adding the next
@@ -170,6 +172,9 @@ const RATE_AGGRESSIVE = 1.1;
 // Counting those as stalls used to tear down healthy streams within a
 // second of going live.
 const STALL_TIMEOUT_MS = 6000;
+const PAINT_CHECK_MS = 500;
+// Missing frames this long in a row and the camera no longer counts as live
+const BROKEN_IS_LIVE_MS = 1000;
 
 // WebKit (Safari, every iOS browser, and iOS home-screen apps — whose user
 // agent has no "Safari" token) doesn't handle variable playback rate well
@@ -895,9 +900,18 @@ export class StreamSession {
     const full = new RelayFeed(this.slug, { fromNext: !fromTap && !this.onFastLink });
     this.nextFeed = full;
     const opening = full.open();
-    const deadline = setTimeout(() => {
+    const giveUp = () => {
       if (gen === this.gen && this.nextFeed === full) this.pendingFail?.();
-    }, UPGRADE_TIMEOUT);
+    };
+    let deadline = setTimeout(giveUp, KEYFRAME_WAIT_MS);
+    const askedAt = performance.now();
+    liveTimings.upgrading(this.slug, null);
+    void full.firstVideo.then(() => {
+      if (this.nextFeed !== full) return;
+      clearTimeout(deadline);
+      deadline = setTimeout(giveUp, UPGRADE_TIMEOUT);
+      liveTimings.upgrading(this.slug, performance.now() - askedAt);
+    });
     watchForCrowding();
 
     // The first bytes say what it is. A tap can't wait for them.
@@ -1201,7 +1215,10 @@ export class StreamSession {
       const begin = (mime: string): boolean => {
         // Handshake complete — swap to the longer first-frame allowance
         handshakeDone = true;
-        armTimeout(autoplayBlocked ? AUTOPLAY_BLOCKED_TIMEOUT : MEDIA_TIMEOUT);
+        const waiting = feed !== null && !feed.hasVideo; // for its first keyframe
+        armTimeout(
+          autoplayBlocked ? AUTOPLAY_BLOCKED_TIMEOUT : waiting ? KEYFRAME_WAIT_MS : MEDIA_TIMEOUT,
+        );
         try {
           sourceBuffer = ms.addSourceBuffer(mime);
           sourceBuffer.mode = "segments";
@@ -1279,6 +1296,7 @@ export class StreamSession {
         const sink: FeedSink = {
           onInit: (mime, init) => {
             if (stale()) return;
+            if (sourceBuffer) return onInit(init); // its parameters changed
             if (MS.isTypeSupported(mime) && begin(mime)) return onInit(init);
             // This browser can't play what the relay carries (an audio codec,
             // usually) — go2rtc can pick another one for it
@@ -1332,7 +1350,8 @@ export class StreamSession {
         // The clock alone may just be the sound going on
         const frames = framesShown(video);
         const moving = video.currentTime !== lastPos && (frames === null || frames !== lastFrames);
-        if (video.paused || moving || document.visibilityState === "hidden") {
+        const waiting = feed !== null && !feed.hasVideo; // for its first keyframe
+        if (video.paused || moving || waiting || document.visibilityState === "hidden") {
           lastPos = video.currentTime;
           lastFrames = frames;
           lastProgressAt = now;
@@ -1395,7 +1414,7 @@ export class StreamSession {
           if (painter.gotNothingFor(NO_PICTURE_MS) && visibleFor(CANVAS_TIMEOUT)) cannotPlay("no picture");
           else fail();
         },
-        replacing ? UPGRADE_TIMEOUT : CANVAS_TIMEOUT,
+        replacing ? KEYFRAME_WAIT_MS + UPGRADE_TIMEOUT : CANVAS_TIMEOUT, // see upgrade()
       );
       const cannotPlay = (why: string) => {
         noteCantPlay("canvas", feed.stream);
@@ -1421,7 +1440,8 @@ export class StreamSession {
         (reason) => {
           if (gen !== this.gen) return;
           if (painting) this.onDrop(gen);
-          else if (reason === "ended") fail();
+          // iOS takes the decoder away from an app in the background
+          else if (reason === "ended" || !visibleFor(0)) fail();
           else cannotPlay(reason === "flat" ? "empty picture" : "error");
         },
         () => !replacing || feed.lag < this.liveLag,
@@ -1436,8 +1456,15 @@ export class StreamSession {
     this.paintTimer = setInterval(() => {
       if (gen !== this.gen || !this.painter) return;
       if (document.visibilityState === "hidden") return; // rAF is paused
-      if (Date.now() - this.painter.lastPaintAt > STALL_TIMEOUT_MS) this.onDrop(gen);
-    }, BUFFER_TRIM_INTERVAL);
+      const { lastPaintAt, brokenSince } = this.painter;
+      const now = Date.now();
+      // Frames went missing: what is on the screen isn't live. A new connection
+      // would only get to the same gap, so give it more time.
+      const broken = brokenSince !== null && now - brokenSince > BROKEN_IS_LIVE_MS;
+      this.setState(broken ? "connecting" : "live");
+      if (brokenSince !== null) liveTimings.gap(this.slug, brokenSince);
+      if (now - lastPaintAt > (broken ? KEYFRAME_WAIT_MS : STALL_TIMEOUT_MS)) this.onDrop(gen);
+    }, PAINT_CHECK_MS);
   }
 
   private connectWebRTC(gen: number): Promise<boolean> {
