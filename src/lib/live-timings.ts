@@ -7,8 +7,11 @@
 export interface LiveOpening {
   /** When (ms epoch) */
   at: number;
-  /** The app was opened, or live view came back in an app already running */
-  kind: "open" | "return";
+  /**
+   * The app was opened on live view, live view was opened later (after a
+   * login, or from another page), or it came back
+   */
+  kind: "open" | "later" | "return";
   /** All of these are ms from the start of the opening */
   page: number | null; // the page itself started to arrive
   saved?: boolean; // the page came from the copy on the device
@@ -27,6 +30,8 @@ export interface LiveOpening {
   how?: string[];
   /** Tries that were given up, and why: "camera 2, H.265, video player: ..." */
   dropped?: string[];
+  /** The same, while the camera went on showing its picture another way */
+  hidden?: string[];
   /** Moves to full quality that were given up as too slow */
   tooSlow?: number;
   /** The last try to move to full quality: how long its keyframe took */
@@ -47,7 +52,7 @@ const KEEP = 10;
 // Streams starting this close together belong to the same opening
 const SAME_OPENING_MS = 1500;
 // Anything later than this isn't the opening anymore
-const OPENING_MAX_MS = 30000;
+const OPENING_MAX_MS = 120_000;
 
 /** Collects one opening after another; separate from the storage for tests. */
 export class LiveTimings {
@@ -58,9 +63,20 @@ export class LiveTimings {
   private counted = new Set<string>();
   private toFull = new Set<string>();
   private loaded = false;
+  private elsewhereFirst = false;
+  private backAt: number | null = null;
   private gapAt = new Map<string, number>();
 
   constructor(private readonly save: (opening: LiveOpening) => void) {}
+
+  /**
+   * Another page than live view is showing. The page load, and the time spent
+   * there (logging in, say), have nothing to do with live view from now on.
+   */
+  elsewhere(): void {
+    if (!this.loaded) this.elsewhereFirst = true;
+    this.loaded = true;
+  }
 
   /**
    * A camera starts connecting. `page` is when the page began to arrive, for
@@ -77,14 +93,17 @@ export class LiveTimings {
     if (again && this.current) return;
     if (!this.current || now - this.lastAskAt > SAME_OPENING_MS) {
       const fresh = !this.loaded && page !== null;
+      const first = this.elsewhereFirst;
       this.loaded = true;
+      this.elsewhereFirst = false;
+      this.backAt = null;
       this.startedAt = fresh ? 0 : now;
       this.waiting.clear();
       this.counted.clear();
       this.toFull.clear();
       this.current = {
         at: Date.now(),
-        kind: fresh ? "open" : "return",
+        kind: fresh ? "open" : first ? "later" : "return",
         page: fresh ? Math.round(page) : null,
         ...(fresh && saved ? { saved } : {}),
         app: Math.round(now - this.startedAt),
@@ -131,14 +150,14 @@ export class LiveTimings {
     });
   }
 
-  /** A way of playing a camera was given up. */
-  dropped(slug: string, codec: string | null, why: string): void {
+  /** A way of playing a camera was given up, maybe with another one `showing`. */
+  dropped(slug: string, codec: string | null, why: string, showing = false): void {
     const { current } = this;
     const n = this.number(slug);
     if (!current || n === 0) return;
     const line = [`camera ${n}`, codec, why].filter(Boolean).join(", ");
-    current.dropped ??= [];
-    if (current.dropped.length < 8 && !current.dropped.includes(line)) current.dropped.push(line);
+    const list = (current[showing ? "hidden" : "dropped"] ??= []);
+    if (list.length < 8 && !list.includes(line)) list.push(line);
     // Worth keeping even if no camera gets live
     this.save(current);
   }
@@ -173,9 +192,23 @@ export class LiveTimings {
     });
   }
 
+  /** ...and is back. If the cameras then just go on, it is the same opening. */
+  back(now: number): void {
+    if (this.current?.left !== undefined) this.backAt ??= now;
+  }
+
+  /** Something goes on in this opening: don't count the time away. */
+  private goOn(current: LiveOpening): void {
+    if (this.backAt === null || current.left === undefined) return;
+    this.startedAt = this.backAt - current.left;
+    delete current.left;
+    this.backAt = null;
+  }
+
   private note(change: (current: LiveOpening) => void): void {
     const { current } = this;
     if (!current || current.live.length === 0) return;
+    this.goOn(current);
     change(current);
     this.save(current);
   }
@@ -183,8 +216,10 @@ export class LiveTimings {
   /** A camera shows moving video, at the given quality. */
   live(slug: string, now: number, quality: "light" | "full", kb: number, direct = false): void {
     const { current } = this;
+    if (!current) return;
+    this.goOn(current);
     const ms = Math.round(now - this.startedAt);
-    if (!current || ms > OPENING_MAX_MS) return;
+    if (ms > OPENING_MAX_MS) return;
     if (this.waiting.delete(slug)) {
       current.live.push(ms);
       if (current.kind === "open") current.kb ??= kb;

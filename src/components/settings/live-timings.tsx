@@ -18,6 +18,16 @@ function snapshot(): LiveOpening[] {
 const EMPTY: LiveOpening[] = [];
 const subscribe = () => () => {};
 
+const TITLES: Record<LiveOpening["kind"], string> = {
+  open: "Opened the app",
+  later: "Opened live view",
+  return: "Came back to live view",
+};
+
+// Before "later" existed, time on the login page counted as part of the
+// opening, and the pictures that came after it did not
+const isMistaken = (o: LiveOpening) => o.kind === "open" && o.live.length === 0 && o.app > 30_000;
+
 function Row({ opening: o }: { opening: LiveOpening }) {
   const steps = [
     o.page !== null && `page ${seconds(o.page)}${o.saved ? " (saved copy)" : ""}`,
@@ -36,17 +46,20 @@ function Row({ opening: o }: { opening: LiveOpening }) {
         : `camera ${o.upgrade.camera} got a keyframe after ${seconds(o.upgrade.keyframe)}`),
     o.tooSlow && "too slow for more",
     o.gaps && `frames missing ${o.gaps}x`,
-    o.left !== undefined && `left after ${seconds(o.left)}`,
+    // With all at full quality, that happened while live view was closed
+    o.left !== undefined &&
+      `${o.full.length === o.cameras ? "was closed" : "left"} after ${seconds(o.left)}`,
     o.direct && `${o.direct} without the relay`,
     o.kb !== null && `${o.kb} KB first`,
     `light start ${o.light} of ${o.cameras}`,
     o.how?.length && `played as ${o.how.map((how) => how || "nothing").join(" / ")}`,
     o.dropped?.length && `gave up on ${o.dropped.join("; ")}`,
+    o.hidden?.length && `picture stayed on the canvas for ${o.hidden.join("; ")}`,
   ].filter(Boolean);
   return (
     <li className="border-t border-border/50 pt-2">
       <div className="flex items-center justify-between text-sm">
-        <span>{o.kind === "open" ? "Opened the app" : "Came back to live view"}</span>
+        <span>{TITLES[o.kind]}</span>
         <span className="font-medium tabular-nums">{o.live.length > 0 ? seconds(o.live[0]) : "no picture"}</span>
       </div>
       <p className="text-xs text-muted-foreground mt-0.5">
@@ -59,7 +72,7 @@ function Row({ opening: o }: { opening: LiveOpening }) {
 /** Where the time went when live view was last opened on this device. */
 export function LiveTimingsCard() {
   const openings = useSyncExternalStore(subscribe, snapshot, () => EMPTY).filter(
-    (o) => o.live?.length > 0 || o.dropped?.length,
+    (o) => o.live?.length > 0 || (o.dropped?.length && !isMistaken(o)),
   );
   return (
     <div className="rounded-xl bg-card shadow-sm p-3">
