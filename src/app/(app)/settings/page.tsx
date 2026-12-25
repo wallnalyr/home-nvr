@@ -9,6 +9,7 @@ import { FrigateSettings } from "@/components/settings/frigate-settings";
 import { ApiKeySettings } from "@/components/settings/api-key-settings";
 import { ObjectsSettings } from "@/components/settings/objects-settings";
 import { LogOut } from "lucide-react";
+import { forgetSession } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
 const TABS = ["System", "Objects", "Notifications", "Frigate"] as const;
@@ -23,10 +24,7 @@ export default function SettingsPage() {
     if (loggingOut) return;
     setLoggingOut(true);
     await fetch("/api/auth/logout", { method: "POST" });
-    try {
-      localStorage.removeItem("session-token-backup");
-      localStorage.removeItem("auth-token-backup");
-    } catch {}
+    await forgetSession();
     router.push("/login");
     router.refresh();
   };

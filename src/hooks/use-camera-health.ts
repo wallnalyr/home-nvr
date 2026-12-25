@@ -1,6 +1,7 @@
 "use client";
 
 import useSWR from "swr";
+import { useStartupSettled } from "@/lib/startup";
 import type { CameraHealth } from "@/lib/stream-warmer";
 
 const fetcher = async (url: string) => {
@@ -10,8 +11,9 @@ const fetcher = async (url: string) => {
 };
 
 export function useCameraHealth(): Record<string, CameraHealth> {
+  const settled = useStartupSettled();
   const { data } = useSWR<Record<string, CameraHealth>>(
-    "/api/system/camera-health",
+    settled ? "/api/system/camera-health" : null,
     fetcher,
     { refreshInterval: 10000, revalidateOnFocus: true }
   );

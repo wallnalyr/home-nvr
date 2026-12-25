@@ -13,6 +13,8 @@ import {
   takeStamp,
   videoTrackId,
 } from "@/lib/fmp4";
+import { CONNECTION_PROBE } from "@/lib/live-timings";
+import { restoreSession } from "@/lib/session";
 
 export interface FeedSink {
   onInit(mime: string, init: Uint8Array<ArrayBuffer>): void;
@@ -20,7 +22,13 @@ export interface FeedSink {
   onEnd(): void;
 }
 
-const RESPONSE_TIMEOUT_MS = 6000;
+// Includes waking the phone's connection: opening the app from its saved copy,
+// this is the first thing it asks the network for
+const RESPONSE_TIMEOUT_MS = 9000;
+// A request can fail right away while the phone is changing networks, or on a
+// connection that died in the background. Asking again usually works.
+const RETRY_AFTER_MS = [0, 250, 500, 750, 1000];
+
 
 // Browsers allow six connections per host over HTTP/1.1, and every live
 // stream holds one. Behind TLS the proxy speaks HTTP/2 and there is no such
@@ -66,11 +74,14 @@ const EARLY_MAX_AGE_MS = 10000;
  * the screen, and only the topmost one if it has no light stream — several
  * full streams starting at once hold each other up (see stream-session.ts).
  * Only over HTTPS (HTTP/2) — see MAX_STREAMS_HTTP1.
+ *
+ * A tiny request goes first: the browser only tells how long name lookup and
+ * connecting took once a request has ended, and those for video don't.
  */
 export function earlyRequestScript(cameras: { slug: string; light: boolean }[]): string {
   const list = JSON.stringify(cameras.map((c) => [liveUrl(c.slug, { quality: "light" }), c.slug, c.light])).replace(/</g, "\\u003c");
   // One column below 640px (see camera-grid.tsx): 16:9 tiles plus a title row
-  return `(function(s){if(location.protocol!=="https:"||!window.AbortController)return;var e=window.__liveEarly={},w=innerWidth,n=w<640?Math.ceil(innerHeight/((w-32)*.5625+46)):s.length;s.slice(0,n).forEach(function(k,i){if(i&&!k[2])return;var c=new AbortController(),q={at:Date.now(),askedAt:performance.now(),abort:c};q.response=fetch(k[0],{signal:c.signal,cache:"no-store"}).then(function(r){q.answeredAt=performance.now();return r});q.response.catch(function(){});e[k[1]]=q});setTimeout(function(){for(var k in e)e[k].abort.abort()},${EARLY_MAX_AGE_MS})})(${list});`;
+  return `(function(s){if(location.protocol!=="https:"||!window.AbortController)return;fetch("${CONNECTION_PROBE}",{cache:"no-store"}).catch(function(){});var e=window.__liveEarly={},w=innerWidth,n=w<640?Math.ceil(innerHeight/((w-32)*.5625+46)):s.length;s.slice(0,n).forEach(function(k,i){if(i&&!k[2])return;var c=new AbortController(),q={at:Date.now(),askedAt:performance.now(),abort:c};q.response=fetch(k[0],{signal:c.signal,cache:"no-store"}).then(function(r){q.answeredAt=performance.now();return r});q.response.catch(function(){});e[k[1]]=q});setTimeout(function(){for(var k in e)e[k].abort.abort()},${EARLY_MAX_AGE_MS})})(${list});`;
 }
 
 /** The page's own early request for this camera; each is used once. */
@@ -79,11 +90,26 @@ function takeEarlyRequest(slug: string): EarlyRequest | null {
   const early = all?.[slug];
   if (!all || !early) return null;
   delete all[slug];
-  if (Date.now() - early.at > EARLY_MAX_AGE_MS / 2) {
+  if (Date.now() - early.at > EARLY_MAX_AGE_MS / 2 && !early.answeredAt) {
     early.abort.abort();
     return null;
   }
   return early;
+}
+
+/**
+ * The quickest answer to one of the app's own requests lately, in ms: about a
+ * round trip to the server. A live request can't tell, since the first one
+ * also waits for the connection to be made.
+ */
+export function roundTrip(): number {
+  const since = performance.now() - 20000;
+  let best = Infinity;
+  for (const e of performance.getEntriesByType("resource") as PerformanceResourceTiming[]) {
+    if (e.startTime < since || e.requestStart === 0 || !e.name.includes("/api/")) continue;
+    best = Math.min(best, e.responseStart - e.requestStart);
+  }
+  return best;
 }
 
 // See STAMP_AT_ATTACH in live-relay.ts
@@ -103,7 +129,8 @@ export class RelayFeed {
 
   private controller = new AbortController();
   private sinks = new Set<FeedSink>();
-  private answeredAt = 0;
+  /** When the server started to answer (performance.now()) */
+  answeredAt = 0;
   private mime = "";
   private init: Uint8Array<ArrayBuffer> | null = null;
   private track: number | null = null;
@@ -121,25 +148,16 @@ export class RelayFeed {
     openStreams++;
     const timer = setTimeout(() => this.controller.abort(), RESPONSE_TIMEOUT_MS);
     let reader: ReadableStreamDefaultReader<Uint8Array>;
-    const askedAt = performance.now();
     try {
-      const early = this.options.quality === "light" ? takeEarlyRequest(this.slug) : null;
-      if (early) {
-        this.controller.signal.addEventListener("abort", () => early.abort.abort());
-      }
-      const res = await (early?.response ??
-        fetch(liveUrl(this.slug, this.options), {
-          signal: this.controller.signal,
-          cache: "no-store",
-        }));
+      const { res, askedAt, answeredAt } = await this.request();
       const mime = res.headers.get("x-live-mime");
       if (!res.ok || !res.body || !mime) {
         this.controller.abort();
         openStreams--;
         return false;
       }
-      this.answeredAt = early?.answeredAt ?? performance.now();
-      this.turnaround = this.answeredAt - (early?.askedAt ?? askedAt);
+      this.answeredAt = answeredAt;
+      this.turnaround = answeredAt - askedAt;
       this.quality = res.headers.get("x-live-quality") === "light" ? "light" : "full";
       this.mime = mime;
       reader = res.body.getReader();
@@ -151,6 +169,32 @@ export class RelayFeed {
     }
     void this.pump(reader);
     return true;
+  }
+
+  private async request(): Promise<{ res: Response; askedAt: number; answeredAt: number }> {
+    const { signal } = this.controller;
+    const early = this.options.quality === "light" ? takeEarlyRequest(this.slug) : null;
+    if (early) signal.addEventListener("abort", () => early.abort.abort());
+    let first = early?.response;
+    let renewed = false;
+    for (let attempt = 0; ; attempt++) {
+      const askedAt = first && early ? early.askedAt : performance.now();
+      try {
+        const res = await (first ??
+          fetch(liveUrl(this.slug, this.options), { signal, cache: "no-store" }));
+        const answeredAt = (first && early?.answeredAt) || performance.now();
+        // iOS may have dropped the login cookie since the app was last open
+        if (res.status !== 401 || renewed || !(await restoreSession())) {
+          return { res, askedAt, answeredAt };
+        }
+        renewed = true;
+      } catch (err) {
+        if (signal.aborted || attempt >= RETRY_AFTER_MS.length) throw err;
+        await new Promise((r) => setTimeout(r, RETRY_AFTER_MS[attempt]));
+        if (signal.aborted) throw err;
+      }
+      first = undefined;
+    }
   }
 
   /** Send everything since the last keyframe, and all that follows, to `sink`. */

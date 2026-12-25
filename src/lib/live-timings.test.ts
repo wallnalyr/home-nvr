@@ -41,4 +41,23 @@ describe("LiveTimings", () => {
     t.live("a", 1900, "full", 1);
     expect(last()).toMatchObject({ kind: "return", cameras: 1, live: [1300], full: [1300] });
   });
+
+  it("tells a slow connection from a view that was left early", () => {
+    const { t, last } = recorder();
+    t.ask("a", 60, 10, true);
+    t.ask("b", 61, 10, true);
+    t.answered(2900);
+    t.answered(3000);
+    t.live("a", 3100, "light", 1);
+    t.live("b", 3150, "light", 1);
+    t.live("a", 5000, "full", 1);
+    t.tooSlow();
+    t.left(9000);
+    t.left(20000);
+    expect(last()).toMatchObject({
+      saved: true, page: 10, app: 60, server: 2900, tooSlow: 1, left: 9000, full: [5000],
+    });
+    t.live("b", 12000, "full", 1);
+    expect(last()).toMatchObject({ full: [5000, 12000] });
+  });
 });

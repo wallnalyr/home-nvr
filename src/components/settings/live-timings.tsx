@@ -20,12 +20,18 @@ const subscribe = () => () => {};
 
 function Row({ opening: o }: { opening: LiveOpening }) {
   const steps = [
-    o.page !== null && `page ${seconds(o.page)}`,
+    o.page !== null && `page ${seconds(o.page)}${o.saved ? " (saved copy)" : ""}`,
     o.page !== null && `app ready ${seconds(o.app)}`,
+    o.connected !== undefined && `name found ${seconds(o.lookup ?? 0)}`,
+    o.connected !== undefined && `connected ${seconds(o.connected)}`,
+    o.server !== undefined && `server answered ${seconds(o.server)}`,
     o.live.length > 1 && `all ${o.live.length} live ${seconds(Math.max(...o.live))}`,
     o.full.length === o.cameras
       ? `full quality ${seconds(Math.max(...o.full))}`
       : `full quality ${o.full.length} of ${o.cameras}`,
+    o.tooSlow && "too slow for more",
+    o.left !== undefined && `left after ${seconds(o.left)}`,
+    o.direct && `${o.direct} without the relay`,
     o.kb !== null && `${o.kb} KB first`,
     `light start ${o.light} of ${o.cameras}`,
   ].filter(Boolean);

@@ -12,6 +12,7 @@
  * lingering never costs bandwidth while the user isn't looking.
  */
 
+import { liveTimings } from "@/lib/live-timings";
 import { StreamSession } from "@/lib/stream-session";
 
 const LINGER_MS = 30000;
@@ -65,6 +66,7 @@ function bindVisibility() {
   }
   document.addEventListener("visibilitychange", () => {
     const hidden = document.visibilityState === "hidden";
+    if (hidden) liveTimings.left(performance.now());
     for (const [slug, entry] of pool) {
       if (entry.refs === 0) {
         if (hidden) destroyEntry(slug, entry);
@@ -126,6 +128,7 @@ export function releaseStream(session: StreamSession): void {
   entry.refs = Math.max(0, entry.refs - 1);
   if (entry.refs > 0) return;
 
+  liveTimings.left(performance.now());
   session.video.muted = true;
   session.setFullscreen(false);
 

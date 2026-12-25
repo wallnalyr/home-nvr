@@ -35,8 +35,9 @@ import {
   trackTimescales,
   videoTrackId,
 } from "@/lib/fmp4";
-import { liveTimings, pageArrivedAt } from "@/lib/live-timings";
-import { RelayFeed, type FeedSink } from "@/lib/relay-feed";
+import { liveTimings, noteConnection, pageArrivedAt, pageWasSaved } from "@/lib/live-timings";
+import { RelayFeed, roundTrip, type FeedSink } from "@/lib/relay-feed";
+import { cameraLive, serverAnswered } from "@/lib/startup";
 
 export type StreamStatus = "connecting" | "live" | "offline";
 export type StreamMethod = "mse" | "canvas" | "webrtc" | null;
@@ -296,6 +297,7 @@ function runUpgrades(): void {
     void session.upgrade().then((result) => {
       upgradesRunning--;
       if (result === "too-slow") {
+        liveTimings.tooSlow();
         upgradeQueue.add(session);
         pauseUpgrades();
       }
@@ -457,7 +459,7 @@ export class StreamSession {
   }
 
   get onFastLink(): boolean {
-    return (this.feed?.turnaround ?? Infinity) < FAST_LINK_MS;
+    return Math.min(this.feed?.turnaround ?? Infinity, roundTrip()) < FAST_LINK_MS;
   }
 
   private get liveLag(): number {
@@ -766,7 +768,7 @@ export class StreamSession {
     // While quietly retrying after giving up, keep showing offline until
     // something actually plays — no flicker back to "connecting".
     if (!this.gaveUp) this.setState("connecting", null);
-    liveTimings.ask(this.slug, performance.now(), pageArrivedAt());
+    liveTimings.ask(this.slug, performance.now(), pageArrivedAt(), pageWasSaved());
 
     if (!this.hasLight) {
       await takeLead(this);
@@ -776,6 +778,10 @@ export class StreamSession {
     this.feed = feed;
     const relayed = await feed.open();
     if (gen !== this.gen) return; // superseded while we waited
+    if (relayed) {
+      liveTimings.answered(feed.answeredAt);
+      serverAnswered();
+    }
 
     if (relayed && canPlayOnCanvas() && !canvasFailed) {
       if (await this.connectCanvas(gen, feed)) {
@@ -950,7 +956,10 @@ export class StreamSession {
       performance.now(),
       this.ws || method === "webrtc" ? "full" : (this.feed?.quality ?? "full"),
       Math.round(RelayFeed.totalBytes / 1024),
+      this.ws !== null || method === "webrtc",
     );
+    noteConnection();
+    cameraLive();
     if (this.live) return; // a takeover: it has been live all along
     this.live = true;
     this.gaveUp = false;
