@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { AddressInfo, Socket } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  correctInit,
   Fmp4Splitter,
   fragmentStartsWithKeyframe,
   fragmentTiming,
@@ -10,6 +11,7 @@ import {
   takeStamp,
   withDecodeTime,
 } from "./fmp4";
+import { pps, slice, SPS } from "./h264-samples";
 import { LiveRelay, type LiveViewer } from "./live-relay";
 
 // --- Minimal fMP4 like go2rtc's: one sample per fragment, track 1 = video
@@ -70,6 +72,25 @@ const video = (n: number, key = false, size?: number) =>
   fragment(1, START + n * 6000, key, size); // 15 fps
 const audio = (n: number) => fragment(2, 7_000_000 + n * 1024, true);
 
+/** What go2rtc writes for a camera that announces no parameters. */
+const MADE_UP = Buffer.from("0142000affe100076742000af841a201000468ce3880", "hex");
+const H264_INIT = Buffer.concat([
+  box("ftyp", u32(0)),
+  box(
+    "moov",
+    trak(
+      1,
+      "vide",
+      90000,
+      box("minf", box("stbl", box("stsd", u32(0, 1), box("avc1", Buffer.alloc(78), box("avcC", MADE_UP))))),
+    ),
+  ),
+]);
+
+/** A video fragment made of these units. */
+const sampled = (n: number, key: boolean, ...units: Uint8Array[]) =>
+  fragment(1, START + n * 6000, key, 0, Buffer.concat(units.flatMap((u) => [u32(u.length), Buffer.from(u)])));
+
 /** Just enough of a WebSocket server to stand in for go2rtc. */
 class FakeGo2rtc {
   server: Server;
@@ -119,13 +140,18 @@ const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 
 /** Keep reading a viewer; returns the (growing) list of its fragments. */
 function collect(viewer: LiveViewer) {
-  const out: { track: number; time: number; key: boolean }[] = [];
+  const out = Object.assign([] as { track: number; time: number; key: boolean }[], {
+    inits: [] as Buffer[],
+  });
   const splitter = new Fmp4Splitter();
   void (async () => {
     for (let data; (data = await viewer.read()); ) {
       for (const unit of splitter.push(data)) {
         const t = fragmentTiming(unit);
-        if (!t) continue; // init segment
+        if (!t) {
+          out.inits.push(Buffer.from(unit));
+          continue;
+        }
         const key = fragmentStartsWithKeyframe(unit, 1) === true;
         out.push({ track: t.track, time: t.decodeTime, key });
       }
@@ -181,11 +207,7 @@ describe("LiveRelay", () => {
   });
 
   it("corrects a description that go2rtc made up, also for who is watching", async () => {
-    // go2rtc's stand-in parameters, for a camera that announces none
-    const madeUp = Buffer.from("0142000affe100076742000af841a201000468ce3880", "hex");
-    const entry = box("avc1", Buffer.alloc(78), box("avcC", madeUp));
-    const stsd = box("minf", box("stbl", box("stsd", u32(0, 1), entry)));
-    await setup(Buffer.concat([box("ftyp", u32(0)), box("moov", trak(1, "vide", 90000, stsd))]));
+    await setup(H264_INIT);
     const units = (...hex: string[]) =>
       Buffer.concat(hex.flatMap((h) => [u32(h.length / 2), Buffer.from(h, "hex")]));
     const [sps, pps] = ["6742c01fda014016e84000", "68ce3c80"];
@@ -198,8 +220,10 @@ describe("LiveRelay", () => {
     const got = collect(early);
     go2rtc.send(key(1, units(sps, pps, "6588822262")));
     await tick();
-    expect(got).toHaveLength(1);
-    expect(relay.stats.viewers).toBe(0); // sent back for the right description
+    expect(got.map((f) => f.key)).toEqual([true, true]);
+    expect(got.inits).toHaveLength(2); // the right one, ahead of its keyframe
+    expect(got.inits[1].includes(Buffer.from(sps, "hex"))).toBe(true);
+    expect(relay.stats.viewers).toBe(1);
     const viewer = relay.attach()!;
     expect(viewer.mime).toBe('video/mp4; codecs="avc1.42C01F,mp4a.40.2"');
     const first = Buffer.from((await viewer.read())!);
@@ -208,7 +232,29 @@ describe("LiveRelay", () => {
     // Once is enough
     go2rtc.send(key(2, units(sps, pps, "6588822262")));
     await tick();
-    expect(relay.stats.viewers).toBe(1);
+    expect(got.inits).toHaveLength(2);
+    viewer.close();
+  });
+
+  it("hands a slow viewer the new description too when it skips ahead", async () => {
+    const good = correctInit(H264_INIT, [SPS, pps(1)])!.init;
+    await setup(Buffer.from(good));
+    go2rtc.send(sampled(0, true, SPS, pps(1), slice(0, { key: true })));
+    await tick();
+    const viewer = relay.attach()!;
+    const first = await viewer.read();
+    expect(Buffer.from(first!).includes(Buffer.from(pps(1)))).toBe(true);
+    // New parameters come, but it reads nothing until long after
+    go2rtc.send(sampled(1, true, SPS, pps(2), slice(0, { key: true })));
+    for (let i = 2; i < 30; i++) go2rtc.send(sampled(i, false, slice((i - 1) % 16)));
+    go2rtc.send(sampled(30, true, slice(0, { key: true })));
+    await tick();
+    const got = collect(viewer);
+    await tick();
+    expect(got.inits).toHaveLength(1);
+    expect(got.inits[0].includes(Buffer.from(pps(2)))).toBe(true);
+    expect(got.inits[0].includes(Buffer.from(pps(1)))).toBe(false);
+    expect(got.map((f) => f.key)).toEqual([true]);
     viewer.close();
   });
 

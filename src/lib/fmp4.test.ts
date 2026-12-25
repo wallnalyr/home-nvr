@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { pps } from "./h264-samples";
 import {
+  avcSets,
   correctInit,
   fragmentStartsWithKeyframe,
   parameterSets,
@@ -159,6 +161,19 @@ describe("correctInit", () => {
     expect(correctInit(init("avcC", MADE_UP), [SPS])).toBeNull();
     expect(correctInit(init("avcC", MADE_UP), [])).toBeNull();
     expect(correctInit(new Uint8Array(40), [SPS, PPS])).toBeNull();
+  });
+
+  it("goes by the newest of two sets with the same id", () => {
+    // iPhones may take the older one, and decode everything wrongly
+    const old = pps(1);
+    const now = pps(3);
+    const { init: out } = correctInit(init("avcC", MADE_UP), [SPS, old, now])!;
+    expect(avcSets(videoDescription(out)!)).toEqual([SPS, now]);
+    const changed = correctInit(out, [SPS, old])!;
+    expect(avcSets(videoDescription(changed.init)!)).toEqual([SPS, old]);
+    // Different ids stay side by side
+    const both = correctInit(out, [SPS, old, pps(0, 1)])!;
+    expect(avcSets(videoDescription(both.init)!)).toEqual([SPS, old, pps(0, 1)]);
   });
 
   it("does the same for H.265, with the real profile and level", () => {

@@ -29,6 +29,10 @@ export interface LiveOpening {
   dropped?: string[];
   /** Moves to full quality that were given up as too slow */
   tooSlow?: number;
+  /** The last try to move to full quality: how long its keyframe took */
+  upgrade?: { camera: number; keyframe: number | null };
+  /** Times that frames were missing and the picture had to wait for new ones */
+  gaps?: number;
   /** When live view was left, if that was before all were at full quality */
   left?: number;
   /** Video received by the time of the first live picture (app openings only) */
@@ -54,6 +58,7 @@ export class LiveTimings {
   private counted = new Set<string>();
   private toFull = new Set<string>();
   private loaded = false;
+  private gapAt = new Map<string, number>();
 
   constructor(private readonly save: (opening: LiveOpening) => void) {}
 
@@ -141,6 +146,22 @@ export class LiveTimings {
   /** A camera's full stream didn't get going in time. */
   tooSlow(): void {
     this.note((current) => (current.tooSlow = (current.tooSlow ?? 0) + 1));
+  }
+
+  /** A camera is moving to full quality, which takes a keyframe. */
+  upgrading(slug: string, keyframe: number | null): void {
+    this.note((current) => {
+      const camera = this.number(slug);
+      if (camera === 0 || current.full.length === current.cameras) return;
+      current.upgrade = { camera, keyframe: keyframe === null ? null : Math.round(keyframe) };
+    });
+  }
+
+  /** Frames of a camera are missing, since `at`. */
+  gap(slug: string, at: number): void {
+    if (this.gapAt.get(slug) === at) return;
+    this.gapAt.set(slug, at);
+    this.note((current) => (current.gaps = (current.gaps ?? 0) + 1));
   }
 
   /** Live view was closed or hidden. */

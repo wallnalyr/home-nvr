@@ -29,7 +29,13 @@ function Row({ opening: o }: { opening: LiveOpening }) {
     o.full.length === o.cameras
       ? `full quality ${seconds(Math.max(...o.full))}`
       : `full quality ${o.full.length} of ${o.cameras}`,
+    o.full.length < o.cameras &&
+      o.upgrade &&
+      (o.upgrade.keyframe === null
+        ? `camera ${o.upgrade.camera} waited for a keyframe`
+        : `camera ${o.upgrade.camera} got a keyframe after ${seconds(o.upgrade.keyframe)}`),
     o.tooSlow && "too slow for more",
+    o.gaps && `frames missing ${o.gaps}x`,
     o.left !== undefined && `left after ${seconds(o.left)}`,
     o.direct && `${o.direct} without the relay`,
     o.kb !== null && `${o.kb} KB first`,
