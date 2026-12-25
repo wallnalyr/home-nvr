@@ -1,9 +1,8 @@
 "use client";
 
 import { useEffect } from "react";
+import { restoreSession } from "@/lib/session";
 
-const SESSION_KEY = "session-token-backup";
-const LEGACY_KEY = "auth-token-backup";
 
 /**
  * Keeps the session alive across iOS PWA cookie purges.
@@ -19,45 +18,23 @@ export function SessionRestorer() {
   useEffect(() => {
     let cancelled = false;
 
-    async function refresh() {
-      localStorage.removeItem(LEGACY_KEY);
-      const backup = localStorage.getItem(SESSION_KEY);
-
-      try {
-        const res = await fetch("/api/auth/refresh", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(backup ? { token: backup } : {}),
-        });
-        if (cancelled) return;
-
-        if (res.ok) {
-          const data = await res.json();
-          if (data.sessionToken) {
-            localStorage.setItem(SESSION_KEY, data.sessionToken);
-          }
-          if (window.location.pathname === "/login") {
-            // Loop guard: if we already auto-redirected once and landed
-            // back on /login, cookies aren't sticking (e.g. Secure cookie
-            // over plain HTTP) — show the form instead of looping.
-            if (sessionStorage.getItem("session-restore-redirected")) {
-              sessionStorage.removeItem("session-restore-redirected");
-              return;
-            }
-            sessionStorage.setItem("session-restore-redirected", "1");
-            window.location.replace("/");
-          } else {
-            sessionStorage.removeItem("session-restore-redirected");
-          }
-        } else if (res.status === 401) {
-          localStorage.removeItem(SESSION_KEY);
+    void restoreSession().then((restored) => {
+      if (cancelled || !restored) return;
+      if (window.location.pathname === "/login") {
+        // Loop guard: if we already auto-redirected once and landed
+        // back on /login, cookies aren't sticking (e.g. Secure cookie
+        // over plain HTTP) — show the form instead of looping.
+        if (sessionStorage.getItem("session-restore-redirected")) {
+          sessionStorage.removeItem("session-restore-redirected");
+          return;
         }
-      } catch {
-        // Network error — leave the backup in place for the next attempt
+        sessionStorage.setItem("session-restore-redirected", "1");
+        window.location.replace("/");
+      } else {
+        sessionStorage.removeItem("session-restore-redirected");
       }
-    }
+    });
 
-    refresh();
     return () => {
       cancelled = true;
     };

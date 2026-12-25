@@ -1,6 +1,7 @@
 "use client";
 
 import useSWR from "swr";
+import { useStartupSettled } from "@/lib/startup";
 import { authFetcherSafe } from "@/lib/fetcher";
 import { useLastSeenEventTime, countUnseenEvents } from "./use-unseen-events";
 
@@ -11,9 +12,11 @@ import { useLastSeenEventTime, countUnseenEvents } from "./use-unseen-events";
 export function useUnseenCount(): number {
   const { lastSeenTime } = useLastSeenEventTime();
 
+  const settled = useStartupSettled();
+
   // Fetch a small number of recent events to count unseen
   const { data: events } = useSWR<Array<{ start_time: number }>>(
-    lastSeenTime > 0 ? `/api/frigate/events?limit=50&after=${lastSeenTime}` : null,
+    settled && lastSeenTime > 0 ? `/api/frigate/events?limit=50&after=${lastSeenTime}` : null,
     authFetcherSafe,
     {
       refreshInterval: 30000,

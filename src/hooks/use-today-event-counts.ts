@@ -3,6 +3,7 @@
 import useSWR from "swr";
 import { useMemo } from "react";
 import { startOfDay, getUnixTime } from "date-fns";
+import { useStartupSettled } from "@/lib/startup";
 import { tzFromDate } from "@/lib/timezone";
 
 const fetcher = async (url: string) => {
@@ -17,8 +18,9 @@ export function useTodayEventCounts(): Record<string, number> {
     return getUnixTime(startOfDay(tzFromDate(new Date())));
   }, []);
 
+  const settled = useStartupSettled();
   const { data } = useSWR<Array<{ camera: string }>>(
-    `/api/frigate/events?after=${after}&limit=100`,
+    settled ? `/api/frigate/events?after=${after}&limit=100` : null,
     fetcher,
     { refreshInterval: 30000, revalidateOnFocus: true }
   );

@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { Camera, CircleDot, Clock, Film, Settings } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { motion } from "framer-motion";
+import { useStartupSettled } from "@/lib/startup";
 import { useUnseenCount } from "@/hooks/use-unseen-count";
 
 const NAV_ITEMS = [
@@ -17,6 +18,7 @@ const NAV_ITEMS = [
 
 export function BottomNav() {
   const pathname = usePathname();
+  const settled = useStartupSettled();
   const unseenCount = useUnseenCount();
 
   const isActive = (href: string) => {
@@ -40,6 +42,7 @@ export function BottomNav() {
             <Link
               key={item.href}
               href={item.href}
+              prefetch={settled ? null : false}
               className={cn(
                 "tap-target flex flex-col items-center gap-0.5 px-3 py-1 transition-colors relative",
                 active ? "text-ios-blue" : "text-ios-gray"

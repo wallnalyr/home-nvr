@@ -1,7 +1,12 @@
 /// <reference lib="webworker" />
 
 const CACHE_NAME = "camera-monitor-v4";
-const STATIC_ASSETS = ["/", "/login"];
+const STATIC_ASSETS = ["/login"];
+// A copy of the live page to open the app with, without waiting for the
+// network. Only stored together with every file it needs (see refreshShell).
+const SHELL_CACHE = "camera-monitor-shell-v1";
+const SHELL_URL = "/";
+const SHELL_START_MS = 8000;
 
 // Tags that should be cleared on app open (not event notifications)
 function isTransientTag(tag) {
@@ -26,7 +31,7 @@ self.addEventListener("activate", (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((key) => key !== CACHE_NAME)
+          .filter((key) => key !== CACHE_NAME && key !== SHELL_CACHE)
           .map((key) => caches.delete(key))
       )
     )
@@ -34,7 +39,51 @@ self.addEventListener("activate", (event) => {
   self.clients.claim();
 });
 
-// Fetch: cache-first for the app's versioned files, network-first for pages
+/** Fetch one of the app's versioned files, from the cache if it is there. */
+async function versionedFile(request) {
+  const cached = await caches.match(request);
+  if (cached) return cached;
+  const response = await fetch(request);
+  if (response.ok) {
+    const clone = response.clone();
+    caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+  }
+  return response;
+}
+
+/**
+ * Save the current live page for the next time the app opens. It holds no
+ * video and no camera addresses, and everything it then asks for still needs
+ * the login. If the server sends the login page instead, the copy goes.
+ */
+async function refreshShell() {
+  const response = await fetch(SHELL_URL, { credentials: "same-origin", cache: "no-store" });
+  if (response.redirected || response.status === 401) return caches.delete(SHELL_CACHE);
+  if (!response.ok) return;
+  const html = await response.text();
+  const files = new Set(
+    [...html.matchAll(/static\/(?:chunks|css|media)\/[^"'\\\s)<]+/g)].map((m) => `/_next/${m[0]}`)
+  );
+  if (files.size === 0) return;
+  const versioned = await caches.open(CACHE_NAME);
+  await Promise.all(
+    // add() fails, and with it all of this, if a file can't be loaded
+    [...files].map(async (file) => (await versioned.match(file)) || versioned.add(file))
+  );
+  const headers = new Headers(response.headers);
+  for (const name of ["vary", "content-encoding", "content-length", "set-cookie"]) headers.delete(name);
+  // Lets the page tell that it came from here (see live-timings.ts). Should
+  // the app ever fail to start from it, drop it and load the page again.
+  const marker =
+    `window.__SAVED_PAGE__=1;setTimeout(function(){if(!window.__APP_STARTED__)` +
+    `caches.delete("${SHELL_CACHE}").then(function(){location.reload()})},${SHELL_START_MS});`;
+  const marked = html.replace("window.__SERVER_TZ__=", () => marker + "window.__SERVER_TZ__=");
+  const cache = await caches.open(SHELL_CACHE);
+  await cache.put(SHELL_URL, new Response(marked, { headers }));
+}
+
+// Fetch: the live page from its saved copy, the app's versioned files from the
+// cache, other pages from the network first
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
 
@@ -50,18 +99,16 @@ self.addEventListener("fetch", (event) => {
   // them from the cache without asking the server: opening the app then only
   // waits for the page itself.
   if (url.origin === self.location.origin && url.pathname.startsWith("/_next/static/")) {
+    event.respondWith(versionedFile(event.request));
+    return;
+  }
+
+  if (event.request.mode === "navigate" && url.pathname === SHELL_URL && !url.search) {
     event.respondWith(
-      caches.match(event.request).then(
-        (cached) =>
-          cached ||
-          fetch(event.request).then((response) => {
-            if (response.ok) {
-              const clone = response.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-            }
-            return response;
-          })
-      )
+      caches
+        .open(SHELL_CACHE)
+        .then((cache) => cache.match(SHELL_URL))
+        .then((shell) => shell || fetch(event.request))
     );
     return;
   }
@@ -188,6 +235,10 @@ self.addEventListener("message", (event) => {
         await updateBadge();
       })()
     );
+  }
+
+  if (event.data === "refreshShell") {
+    event.waitUntil(refreshShell().catch(() => {}));
   }
 
   if (event.data === "clearAllNotifications") {

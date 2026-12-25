@@ -11,15 +11,28 @@ export interface LiveOpening {
   kind: "open" | "return";
   /** All of these are ms from the start of the opening */
   page: number | null; // the page itself started to arrive
+  saved?: boolean; // the page came from the copy on the device
   app: number; // the player was ready to ask for video
+  lookup?: number; // the server's name was looked up
+  connected?: number; // the connection to it was up
+  server?: number; // the server's first answer to a request for video
   live: number[]; // each camera's first moving picture, in the order they came
   full: number[]; // each camera's switch to full quality
   /** Cameras that were opened, and how many started on the light stream */
   cameras: number;
   light: number;
+  /** Cameras that had to use go2rtc directly, because the relay didn't answer */
+  direct?: number;
+  /** Moves to full quality that were given up as too slow */
+  tooSlow?: number;
+  /** When live view was left, if that was before all were at full quality */
+  left?: number;
   /** Video received by the time of the first live picture (app openings only) */
   kb: number | null;
 }
+
+/** See earlyRequestScript in relay-feed.ts */
+export const CONNECTION_PROBE = "/api/ping";
 
 const KEY = "live-timings";
 const KEEP = 10;
@@ -44,7 +57,7 @@ export class LiveTimings {
    * A camera starts connecting. `page` is when the page began to arrive, for
    * the first opening after a page load that started in the foreground.
    */
-  ask(slug: string, now: number, page: number | null): void {
+  ask(slug: string, now: number, page: number | null, saved = false): void {
     if (!this.current || now - this.lastAskAt > SAME_OPENING_MS) {
       const fresh = !this.loaded && page !== null;
       this.loaded = true;
@@ -56,6 +69,7 @@ export class LiveTimings {
         at: Date.now(),
         kind: fresh ? "open" : "return",
         page: fresh ? Math.round(page) : null,
+        ...(fresh && saved ? { saved } : {}),
         app: Math.round(now - this.startedAt),
         live: [],
         full: [],
@@ -71,14 +85,50 @@ export class LiveTimings {
     this.current.cameras++;
   }
 
+  /** The server started to answer a request for video. */
+  answered(now: number): void {
+    if (this.current) this.current.server ??= Math.max(0, Math.round(now - this.startedAt));
+  }
+
+  /** How the connection came up, if this opening had to make one. */
+  connection(lookupEnd: number, connectEnd: number): void {
+    this.note((current) => {
+      if (current.kind !== "open" || current.connected !== undefined) return;
+      current.lookup = Math.round(lookupEnd);
+      current.connected = Math.round(connectEnd);
+    });
+  }
+
+  /** A camera's full stream didn't get going in time. */
+  tooSlow(): void {
+    this.note((current) => (current.tooSlow = (current.tooSlow ?? 0) + 1));
+  }
+
+  /** Live view was closed or hidden. */
+  left(now: number): void {
+    this.note((current) => {
+      if (current.full.length < current.cameras) {
+        current.left ??= Math.round(now - this.startedAt);
+      }
+    });
+  }
+
+  private note(change: (current: LiveOpening) => void): void {
+    const { current } = this;
+    if (!current || current.live.length === 0) return;
+    change(current);
+    this.save(current);
+  }
+
   /** A camera shows moving video, at the given quality. */
-  live(slug: string, now: number, quality: "light" | "full", kb: number): void {
+  live(slug: string, now: number, quality: "light" | "full", kb: number, direct = false): void {
     const { current } = this;
     const ms = Math.round(now - this.startedAt);
     if (!current || ms > OPENING_MAX_MS) return;
     if (this.waiting.delete(slug)) {
       current.live.push(ms);
       if (current.kind === "open") current.kb ??= kb;
+      if (direct) current.direct = (current.direct ?? 0) + 1;
       if (quality === "light") {
         current.light++;
         this.toFull.add(slug);
@@ -111,6 +161,22 @@ export const liveTimings = new LiveTimings((opening) => {
     /* storage is off or full: no timings then */
   }
 });
+
+/** Add what the browser knows about making the connection, once it does. */
+export function noteConnection(): void {
+  const entries = [
+    ...performance.getEntriesByType("navigation"),
+    ...performance.getEntriesByType("resource").filter((e) => e.name.endsWith(CONNECTION_PROBE)),
+  ] as PerformanceResourceTiming[];
+  // The one that made the connection; the others just used it
+  const made = entries.find((e) => e.connectEnd > e.connectStart && e.connectStart > 0);
+  if (made) liveTimings.connection(made.domainLookupEnd, made.connectEnd);
+}
+
+/** Whether this page came from the copy on the device (see sw.js). */
+export function pageWasSaved(): boolean {
+  return "__SAVED_PAGE__" in window;
+}
 
 /** When the page began to arrive, unless it was opened in the background. */
 export function pageArrivedAt(): number | null {

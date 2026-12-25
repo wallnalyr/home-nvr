@@ -7,11 +7,12 @@ import { useGo2rtcStream } from "@/hooks/use-go2rtc-stream";
 import { usePinchZoom } from "@/hooks/use-pinch-zoom";
 import { useImmersive } from "@/hooks/use-immersive";
 import { shouldRetryOnHealth } from "@/lib/stream-health-retry";
+import { useStartupSettled } from "@/lib/startup";
 
 // Show last snapshot with small spinner for this long before full offline state
 const GRACE_PERIOD_MS = 15000;
 // Fetch the still picture only if live video takes longer than this
-const POSTER_DELAY_MS = 2500;
+const POSTER_DELAY_MS = 1500;
 
 interface CameraFeedProps {
   cameraName: string;
@@ -70,15 +71,17 @@ export const CameraFeed = memo(function CameraFeed({
   // on the next interruption even if an early fetch failed.
   if (isLive && snapshotFailed) setSnapshotFailed(false);
   // The poster is a full-size picture, and loading it along with the video
-  // delays the video on a slow connection — so only when that takes a while
+  // delays the video on a slow connection — so only when that takes a while,
+  // not counting the wait for the connection itself
+  const settled = useStartupSettled();
   const waiting = !serverOffline && (inGracePeriod || (status === "connecting" && !wasLive));
   const [posterDue, setPosterDue] = useState(false);
   if (!waiting && posterDue) setPosterDue(false);
   useEffect(() => {
-    if (!waiting) return;
+    if (!waiting || !settled) return;
     const timer = setTimeout(() => setPosterDue(true), POSTER_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [waiting]);
+  }, [waiting, settled]);
   const showSnapshot = waiting && posterDue && !snapshotFailed;
 
   const showFullSpinner =

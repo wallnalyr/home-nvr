@@ -2,6 +2,7 @@
 
 import { useEffect } from "react";
 import { toast } from "sonner";
+import { useStartupSettled } from "@/lib/startup";
 
 function closeTransientNotifications() {
   if ("serviceWorker" in navigator && navigator.serviceWorker.controller) {
@@ -32,8 +33,26 @@ function showNotificationToast() {
   history.replaceState(null, "", window.location.pathname);
 }
 
+// Leave the video this long after it started
+const SAVE_PAGE_DELAY_MS = 1500;
+
 export function SWRegistrar() {
+  const settled = useStartupSettled();
+
+  // Have the service worker save the current live page for the next opening
   useEffect(() => {
+    if (!settled || !("serviceWorker" in navigator)) return;
+    const timer = setTimeout(() => {
+      navigator.serviceWorker.ready
+        .then((registration) => registration.active?.postMessage("refreshShell"))
+        .catch(() => {});
+    }, SAVE_PAGE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [settled]);
+
+  useEffect(() => {
+    // See refreshShell in sw.js
+    (window as unknown as { __APP_STARTED__?: boolean }).__APP_STARTED__ = true;
     if (!("serviceWorker" in navigator)) return;
 
     navigator.serviceWorker.register("/sw.js").catch(() => {
