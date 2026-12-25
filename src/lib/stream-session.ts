@@ -1073,7 +1073,7 @@ export class StreamSession {
       const cannotPlay = (why: string) => {
         if (stale() || showing()) return broken();
         if (!this.ws) noteCantPlay("mse", feed?.stream ?? null);
-        liveTimings.dropped(this.slug, feed?.codec ?? null, `video player: ${why}`);
+        liveTimings.dropped(this.slug, feed?.codec ?? null, `video player: ${why}`, takeover);
         fail();
       };
       const expectPicture = () => {
@@ -1086,7 +1086,12 @@ export class StreamSession {
           // In the background, or asleep meanwhile: that says nothing
           if (!visibleFor(wait) || Date.now() - armedAt > wait + 500) return expectPicture();
           // Paused is not its fault: the browser hasn't let it start
-          if (!video.paused || video.error) cannotPlay("no picture");
+          if (video.paused && !video.error) return;
+          const ready = (liveEdgeOf(video) ?? video.currentTime) - video.currentTime;
+          cannotPlay(
+            `no picture (${framesShown(video) ?? "?"} frames, ` +
+              `${video.currentTime > 0 ? "running" : "not started"}, ${ready.toFixed(1)} s ready)`,
+          );
         }, wait);
       };
       const takeover = this.takingOver;
@@ -1418,7 +1423,7 @@ export class StreamSession {
       );
       const cannotPlay = (why: string) => {
         noteCantPlay("canvas", feed.stream);
-        liveTimings.dropped(this.slug, feed.codec, `picture decoder: ${why}`);
+        liveTimings.dropped(this.slug, feed.codec, `picture decoder: ${why}`, replacing);
         fail();
       };
 

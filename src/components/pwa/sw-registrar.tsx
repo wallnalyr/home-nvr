@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect } from "react";
+import { usePathname } from "next/navigation";
 import { toast } from "sonner";
+import { liveTimings } from "@/lib/live-timings";
 import { useStartupSettled } from "@/lib/startup";
 
 function closeTransientNotifications() {
@@ -38,6 +40,11 @@ const SAVE_PAGE_DELAY_MS = 1500;
 
 export function SWRegistrar() {
   const settled = useStartupSettled();
+  const pathname = usePathname();
+
+  useEffect(() => {
+    if (pathname !== "/") liveTimings.elsewhere();
+  }, [pathname]);
 
   // Have the service worker save the current live page for the next opening
   useEffect(() => {

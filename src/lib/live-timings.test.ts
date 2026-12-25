@@ -2,13 +2,16 @@ import { describe, expect, it } from "vitest";
 import { LiveTimings, type LiveOpening } from "./live-timings";
 
 function recorder() {
-  const saved = new Map<number, LiveOpening>();
+  const all: LiveOpening[] = [];
   let last: LiveOpening | null = null;
+  let current: LiveOpening | null = null;
   const t = new LiveTimings((o) => {
     last = structuredClone(o);
-    saved.set(o.at, last);
+    if (o !== current) all.push(last);
+    else all[all.length - 1] = last;
+    current = o;
   });
-  return { t, last: () => last };
+  return { t, last: () => last, all: () => all };
 }
 
 describe("LiveTimings", () => {
@@ -74,5 +77,57 @@ describe("LiveTimings", () => {
     t.ask("a", 20000, 10, { again: true });
     t.live("a", 20100, "full", 1);
     expect(last()).toMatchObject({ kind: "open", cameras: 2, live: [3400], direct: 1, how: ["WebRTC"] });
+  });
+
+  it("doesn't count a login, however long, or call it a page load", () => {
+    const { t, last } = recorder();
+    t.elsewhere(); // the login page
+    t.ask("a", 34_800, 400);
+    t.ask("b", 34_801, 400);
+    t.answered(34_900);
+    t.live("a", 35_100, "light", 300);
+    t.live("b", 35_300, "light", 300);
+    t.dropped("a", "H.264", "video player: no picture", true);
+    expect(last()).toMatchObject({
+      kind: "later", page: null, app: 0, server: 100, live: [300, 500], cameras: 2,
+      hidden: ["camera 1, H.264, video player: no picture"],
+    });
+    expect(last()).not.toHaveProperty("dropped");
+    // Later ones are returns again, also from another page
+    t.elsewhere();
+    t.ask("a", 90_000, 400);
+    t.live("a", 90_200, "light", 300);
+    expect(last()).toMatchObject({ kind: "return", app: 0, live: [200] });
+  });
+
+  it("still counts from the page load when the app opens on live view", () => {
+    const { t, last } = recorder();
+    t.ask("a", 3_400, 100);
+    t.live("a", 45_000, "light", 300);
+    expect(last()).toMatchObject({ kind: "open", app: 3_400, live: [45_000] });
+  });
+
+  it("leaves out the time away when the cameras just go on afterwards", () => {
+    const { t, last } = recorder();
+    t.ask("a", 0, 0);
+    t.live("a", 500, "light", 300);
+    t.left(900);
+    expect(last()).toMatchObject({ left: 900 });
+    t.back(8_000);
+    t.live("a", 9_000, "full", 300);
+    expect(last()).toMatchObject({ live: [500], full: [1_900] });
+    expect(last()).not.toHaveProperty("left");
+  });
+
+  it("keeps when live view was left if it starts over", () => {
+    const { t, last, all } = recorder();
+    t.ask("a", 0, 0);
+    t.live("a", 500, "light", 300);
+    t.left(900);
+    t.back(60_000);
+    t.ask("a", 60_001, 0);
+    t.live("a", 60_201, "light", 300);
+    expect(last()).toMatchObject({ kind: "return", live: [200] });
+    expect(all()[0]).toMatchObject({ live: [500], left: 900 });
   });
 });

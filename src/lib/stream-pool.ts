@@ -67,6 +67,7 @@ function bindVisibility() {
   document.addEventListener("visibilitychange", () => {
     const hidden = document.visibilityState === "hidden";
     if (hidden) liveTimings.left(performance.now());
+    else if ([...pool.values()].some((e) => e.refs > 0)) liveTimings.back(performance.now());
     for (const [slug, entry] of pool) {
       if (entry.refs === 0) {
         if (hidden) destroyEntry(slug, entry);
@@ -103,6 +104,7 @@ export function acquireStream(
   hasLight: boolean,
 ): StreamSession {
   bindVisibility();
+  liveTimings.back(performance.now());
   peekStream(slug);
   const entry = pool.get(slug)!;
   entry.refs++;
