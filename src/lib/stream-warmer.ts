@@ -15,6 +15,7 @@
  */
 
 import { getLiveRelay, lightStream, syncLiveRelays } from "@/lib/live-relay";
+import { nextRecovery } from "@/lib/stream-recovery";
 
 const GO2RTC_URL = process.env.FRIGATE_INTERNAL_URL || "http://frigate:1984";
 const SNAPSHOT_INTERVAL_MS = 10000;
@@ -26,8 +27,6 @@ const OFFLINE_THRESHOLD = 3;
 const STALE_THRESHOLD = 6;
 // Don't re-notify for the same camera going offline within 30 minutes
 const OFFLINE_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
-// Try to restart a dead go2rtc stream every 60 seconds
-const STREAM_RESTART_INTERVAL_MS = 60000;
 // Only notify after camera has been offline for this long (gives restarts time to work)
 const OFFLINE_NOTIFY_DELAY_MS = 3 * 60 * 1000; // 3 minutes
 
@@ -47,12 +46,19 @@ export interface CameraHealth {
   restartAttempts: number; // escalation counter (reset on recovery)
 }
 
+/** What /api/system/camera-health adds about a camera's live video. */
+export interface CameraStreams {
+  codec: string | null; // of the main stream
+  light: "ready" | "down" | "none"; // the sub stream
+}
+
 // Use globalThis to survive hot reloads in development
 const globalForWarmer = globalThis as unknown as {
   __snapshotCache?: Map<string, CachedSnapshot>;
   __cameraHealth?: Map<string, CameraHealth>;
   __offlineNotifiedAt?: Map<string, number>;
   __lastRestartAttempt?: Map<string, number>;
+  __lastInterruptingRestart?: number;
   __warmerInterval?: ReturnType<typeof setInterval>;
   __cameraRefreshInterval?: ReturnType<typeof setInterval>;
   __warmerSlugs?: string[];
@@ -171,93 +177,60 @@ async function checkStreamHealth(): Promise<void> {
     } else {
       recordFailure(slug, health, now);
     }
+  }
 
-    // If offline, periodically attempt recovery with escalation
-    if (!health.online) {
-      const lastRestart = lastRestartAttempt.get(slug) || 0;
-      if (now - lastRestart >= STREAM_RESTART_INTERVAL_MS) {
-        lastRestartAttempt.set(slug, now);
-        health.restartAttempts++;
-
-        if (health.restartAttempts <= 1) {
-          // First attempt: config push (least invasive)
-          restartStream(slug).catch(() => {});
-        } else {
-          // Subsequent attempts: tear down go2rtc stream + config push
-          resetStream(slug).catch(() => {});
-        }
-      }
-    }
+  // Try to get cameras that are offline back
+  for (const slug of activeSlugs) {
+    const health = cameraHealth.get(slug);
+    if (!health || health.online) continue;
+    const othersOnline = activeSlugs.some((s) => s !== slug && cameraHealth.get(s)?.online);
+    const next = nextRecovery({
+      now,
+      attempts: health.restartAttempts,
+      lastAttemptAt: lastRestartAttempt.get(slug) ?? 0,
+      othersOnline,
+      lastRestartAt: globalForWarmer.__lastInterruptingRestart ?? 0,
+    });
+    if (next === "wait") continue;
+    lastRestartAttempt.set(slug, now);
+    health.restartAttempts++;
+    if (next === "restart" && othersOnline) globalForWarmer.__lastInterruptingRestart = now;
+    void resetStream(slug, next === "restart");
   }
 }
 
 /**
- * Restart a go2rtc stream by pushing a fresh Frigate config.
- * This triggers a Frigate restart which reinitializes go2rtc with
- * all stream definitions — the same thing a server restart does.
- *
- * Concurrent calls (e.g. from multiple offline cameras in the same tick)
- * are serialized and coalesced inside regenerateFrigateConfig itself.
+ * Set a camera's streams up again in go2rtc. This tears down the connection to
+ * the camera, for one that accepts connections but sends no valid video.
+ * `restart` pushes the config as well, which restarts Frigate and go2rtc: see
+ * stream-recovery.ts for what that costs.
  */
-async function restartStream(slug: string): Promise<void> {
+async function resetStream(slug: string, restart: boolean): Promise<void> {
   try {
-    const { regenerateFrigateConfig } =
-      await import("@/lib/frigate-config-gen");
-    await regenerateFrigateConfig();
-    console.log(
-      `[StreamWarmer] Pushed config to restart streams (triggered by "${slug}")`,
-    );
-  } catch (err) {
-    console.error("[StreamWarmer] Config push for stream restart failed:", err);
-  }
-}
+    const { go2rtcSources, regenerateFrigateConfig } = await import("@/lib/frigate-config-gen");
+    const streams = await go2rtcSources(slug);
 
-/**
- * Hard-reset a go2rtc stream by deleting it and pushing a fresh config.
- * Unlike restartStream(), this tears down go2rtc's upstream RTSP connection
- * to the camera, forcing a completely new session. Used when a config push
- * alone doesn't recover a stale stream (e.g. camera accepts connections
- * but sends no valid video data).
- */
-async function resetStream(slug: string): Promise<void> {
-  try {
-    // Delete the main stream (and sub stream if it exists)
-    const streams = [`src=${encodeURIComponent(slug)}`];
-    // Check if a sub stream exists
-    try {
-      const res = await fetch(`${GO2RTC_URL}/api/streams`, {
-        signal: AbortSignal.timeout(5000),
-      });
-      if (res.ok) {
-        const all = await res.json();
-        if (all[`${slug}_sub`]) {
-          streams.push(`src=${encodeURIComponent(`${slug}_sub`)}`);
-        }
-      }
-    } catch {
-      // Can't check — just delete the main stream
-    }
-
-    // The relay would otherwise hold on to the deleted stream and its
-    // camera connection
+    // The relay would otherwise hold on to the old stream and its camera
+    // connection
     getLiveRelay(slug)?.reset();
     getLiveRelay(lightStream(slug))?.reset();
 
-    for (const param of streams) {
-      await fetch(`${GO2RTC_URL}/api/streams?${param}`, {
-        method: "DELETE",
-        signal: AbortSignal.timeout(5000),
-      }).catch(() => {});
+    for (const [name, sources] of Object.entries(streams)) {
+      const query = new URLSearchParams([["name", name], ...sources.map((src) => ["src", src])]);
+      for (const [method, params] of [
+        ["DELETE", `src=${encodeURIComponent(name)}`],
+        ["PUT", query],
+      ] as const) {
+        await fetch(`${GO2RTC_URL}/api/streams?${params}`, {
+          method,
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => {});
+      }
     }
-
     console.log(
-      `[StreamWarmer] Deleted go2rtc stream(s) for "${slug}", pushing config to re-add`,
+      `[StreamWarmer] Set up go2rtc stream(s) for "${slug}" again${restart ? ", restarting Frigate" : ""}`,
     );
-
-    // Re-add via config push (regenerates all go2rtc stream definitions)
-    const { regenerateFrigateConfig } =
-      await import("@/lib/frigate-config-gen");
-    await regenerateFrigateConfig();
+    if (restart) await regenerateFrigateConfig();
   } catch (err) {
     console.error(`[StreamWarmer] Stream reset failed for "${slug}":`, err);
   }

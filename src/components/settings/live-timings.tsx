@@ -34,12 +34,14 @@ function Row({ opening: o }: { opening: LiveOpening }) {
     o.direct && `${o.direct} without the relay`,
     o.kb !== null && `${o.kb} KB first`,
     `light start ${o.light} of ${o.cameras}`,
+    o.how?.length && `played as ${o.how.map((how) => how || "nothing").join(" / ")}`,
+    o.dropped?.length && `gave up on ${o.dropped.join("; ")}`,
   ].filter(Boolean);
   return (
     <li className="border-t border-border/50 pt-2">
       <div className="flex items-center justify-between text-sm">
         <span>{o.kind === "open" ? "Opened the app" : "Came back to live view"}</span>
-        <span className="font-medium tabular-nums">{seconds(o.live[0])}</span>
+        <span className="font-medium tabular-nums">{o.live.length > 0 ? seconds(o.live[0]) : "no picture"}</span>
       </div>
       <p className="text-xs text-muted-foreground mt-0.5">
         {new Date(o.at).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}: {steps.join(", ")}
@@ -51,7 +53,7 @@ function Row({ opening: o }: { opening: LiveOpening }) {
 /** Where the time went when live view was last opened on this device. */
 export function LiveTimingsCard() {
   const openings = useSyncExternalStore(subscribe, snapshot, () => EMPTY).filter(
-    (o) => o.live?.length > 0,
+    (o) => o.live?.length > 0 || o.dropped?.length,
   );
   return (
     <div className="rounded-xl bg-card shadow-sm p-3">

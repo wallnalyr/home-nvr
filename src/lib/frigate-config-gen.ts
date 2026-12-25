@@ -313,6 +313,14 @@ export async function generateFrigateConfig(): Promise<string> {
   });
 }
 
+/** The go2rtc streams of one camera, by name, with their sources. */
+export async function go2rtcSources(slug: string): Promise<Record<string, string[]>> {
+  const config = yaml.load(await generateFrigateConfig()) as FrigateConfig;
+  return Object.fromEntries(
+    Object.entries(config.go2rtc.streams).filter(([name]) => name === slug || name === `${slug}_sub`),
+  );
+}
+
 async function runRegenerate(): Promise<void> {
   const configYaml = await generateFrigateConfig();
   const configPath =

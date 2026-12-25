@@ -20,9 +20,11 @@
  */
 
 import {
+  correctInit,
   Fmp4Splitter,
   fragmentStartsWithKeyframe,
   fragmentTiming,
+  parameterSets,
   trackTimescales,
   videoTrackId,
   stampBox,
@@ -42,6 +44,8 @@ const MAX_GOP_BYTES = 24 * 1024 * 1024;
 // go2rtc keeps the socket open while it retries a lost camera, so silence
 // is the only sign. Reconnecting also picks up changed stream parameters.
 const SILENCE_MS = 10000;
+// Times a minute that viewers are sent back for a corrected description
+const MAX_CORRECTIONS = 2;
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 5000;
 
@@ -207,6 +211,9 @@ export class LiveRelay {
   private splitter = new Fmp4Splitter();
   private mime: string | null = null;
   private init: Uint8Array | null = null;
+  /** The newest SPS/PPS/VPS units seen in the video itself */
+  private sets: Uint8Array[] = [];
+  private corrections: number[] = [];
   private videoTrack: number | null = null;
   private scales = new Map<number, number>();
 
@@ -235,6 +242,7 @@ export class LiveRelay {
   get stats() {
     return {
       ready: this.ready,
+      codec: this.mime && (/avc1/.test(this.mime) ? "H.264" : /hvc1|hev1/.test(this.mime) ? "H.265" : null),
       viewers: this.viewers.size,
       bufferedBytes: this.gopBytes,
       bufferedFragments: this.gop.length,
@@ -338,7 +346,13 @@ export class LiveRelay {
       this.failures = 0;
     }
 
+    if (isVideo) {
+      const sets = parameterSets(data, /hvc1|hev1/.test(this.mime ?? ""));
+      if (sets.length > 0) this.sets = sets.length > 1 ? sets : [...this.sets, ...sets].slice(-8);
+    }
+
     if (fragment.key) {
+      this.checkInit();
       this.gop = [fragment];
       this.gopBytes = data.length;
     } else if (this.gop.length > 0) {
@@ -350,6 +364,21 @@ export class LiveRelay {
       }
     }
     for (const viewer of this.viewers) viewer.push(fragment);
+  }
+
+  /** Keep the stream's description in line with its video (see correctInit). */
+  private checkInit(): void {
+    const corrected = this.init && correctInit(this.init, this.sets);
+    if (!corrected) return;
+    this.init = corrected.init;
+    this.mime = this.mime?.replace(/(?:avc1|hvc1|hev1)[^",\s]*/, corrected.codec) ?? null;
+    // Whoever is watching was told otherwise: have them come back. Not over
+    // and over though, should a camera keep changing its mind.
+    const now = Date.now();
+    this.corrections = [...this.corrections.filter((at) => now - at < 60_000), now];
+    if (this.corrections.length > MAX_CORRECTIONS) return;
+    for (const viewer of [...this.viewers]) viewer.end();
+    this.viewers.clear();
   }
 
   private fail(): void {
@@ -384,6 +413,7 @@ export class LiveRelay {
     this.splitter = new Fmp4Splitter();
     this.mime = null;
     this.init = null;
+    this.sets = [];
     this.videoTrack = null;
     this.gop = [];
     this.gopBytes = 0;

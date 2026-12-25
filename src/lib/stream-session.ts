@@ -36,7 +36,9 @@ import {
   videoTrackId,
 } from "@/lib/fmp4";
 import { liveTimings, noteConnection, pageArrivedAt, pageWasSaved } from "@/lib/live-timings";
-import { RelayFeed, roundTrip, type FeedSink } from "@/lib/relay-feed";
+import { framesShown, whenPictureShows } from "@/lib/picture-check";
+import { cantPlay, forgetCantPlay, noteCantPlay } from "@/lib/playable";
+import { RelayFeed, roundTrip, type FeedQuality, type FeedSink } from "@/lib/relay-feed";
 import { cameraLive, serverAnswered } from "@/lib/startup";
 
 export type StreamStatus = "connecting" | "live" | "offline";
@@ -76,6 +78,14 @@ const TAKEOVER_DELAY = 750;
 // The video element has to keep up with live this long before it is shown
 const TAKEOVER_SETTLED_MS = 250;
 const MEDIA_TIMEOUT = 12000;
+// With a keyframe and what follows it in hand, a player that works shows a
+// picture well within this. One that doesn't never will: some streams a phone
+// takes in, and even "plays", without decoding them.
+const NO_PICTURE_MS = 2000;
+// ...or this long, if the picture decoder already refused the same stream
+const NO_PICTURE_AFTER_ERROR_MS = 1000;
+// WebRTC doesn't tell when a keyframe came in
+const WEBRTC_PICTURE_MS = 8000;
 // While autoplay is blocked (iOS Low Power Mode) the connection is fine —
 // it's waiting for a tap. Keep it open instead of failing and retrying.
 const AUTOPLAY_BLOCKED_TIMEOUT = 120000;
@@ -192,11 +202,17 @@ let cachedCodecs: string | null = null;
 // Mode). From then on the canvas keeps playing until a tap; without one,
 // WebRTC is used, whose video is a live MediaStream and may autoplay.
 let mseAutoplayRefused = false;
-// Set when this browser turns out not to decode the video for a canvas, so
-// it isn't tried again
-let canvasFailed = false;
-let decoderErrors = 0;
-const MAX_DECODER_ERRORS = 2;
+
+let visibleSince = 0;
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") visibleSince = Date.now();
+  });
+}
+
+function visibleFor(ms: number): boolean {
+  return document.visibilityState === "visible" && Date.now() - visibleSince >= ms;
+}
 
 /**
  * Build a codec preference string for the MSE handshake.
@@ -301,6 +317,7 @@ function runUpgrades(): void {
         upgradeQueue.add(session);
         pauseUpgrades();
       }
+      // "cant-play": this one stays on the light stream, the others go on
       if (result === "done" && !session.onFastLink) runUpgradesIn(UPGRADE_GAP_MS);
       else runUpgrades();
     });
@@ -377,6 +394,7 @@ export class StreamSession {
   private nextFeed: RelayFeed | null = null; // the full stream, before it takes over
   private painter: CanvasPlayer | null = null;
   private takingOver = false;
+  private stopLooking: (() => void) | null = null;
   private upgradeId = 0;
 
   private attemptTimer: ReturnType<typeof setTimeout> | null = null;
@@ -527,7 +545,7 @@ export class StreamSession {
    */
   private async backToCanvas(feed: RelayFeed): Promise<void> {
     const { gen } = this;
-    if (!canPlayOnCanvas() || canvasFailed) return;
+    if (!canPlayOnCanvas()) return;
     if (!(await this.connectCanvas(gen, feed)) || gen !== this.gen) return;
     this.releaseVideo();
     upgradeQueue.add(this);
@@ -671,6 +689,8 @@ export class StreamSession {
     upgradeQueue.delete(this);
     upgraded.delete(this);
     if (lead?.session === this) lead.release();
+    this.stopLooking?.();
+    this.stopLooking = null;
     if (this.ws) {
       this.ws.onopen = null;
       this.ws.onmessage = null;
@@ -749,7 +769,9 @@ export class StreamSession {
       this.msUrl = null;
     }
     const video = this.video;
-    video.onplaying = null;
+    this.stopLooking?.();
+    this.stopLooking = null;
+    video.onerror = null;
     video.playbackRate = RATE_NORMAL;
     video.srcObject = null;
     if (video.hasAttribute("src")) {
@@ -759,7 +781,7 @@ export class StreamSession {
   }
 
   /** Connect, trying each way of playing in turn. */
-  private async connect(): Promise<void> {
+  private async connect(again = false): Promise<void> {
     this.clearTimer("retryTimer");
     this.teardown();
     if (this.destroyed) return;
@@ -768,45 +790,51 @@ export class StreamSession {
     // While quietly retrying after giving up, keep showing offline until
     // something actually plays — no flicker back to "connecting".
     if (!this.gaveUp) this.setState("connecting", null);
-    liveTimings.ask(this.slug, performance.now(), pageArrivedAt(), pageWasSaved());
+    liveTimings.ask(this.slug, performance.now(), pageArrivedAt(), {
+      saved: pageWasSaved(),
+      again,
+    });
 
     if (!this.hasLight) {
       await takeLead(this);
       if (gen !== this.gen) return;
     }
-    const feed = new RelayFeed(this.slug, { quality: "light" });
-    this.feed = feed;
-    const relayed = await feed.open();
-    if (gen !== this.gen) return; // superseded while we waited
-    if (relayed) {
-      liveTimings.answered(feed.answeredAt);
-      serverAnswered();
-    }
-
-    if (relayed && canPlayOnCanvas() && !canvasFailed) {
-      if (await this.connectCanvas(gen, feed)) {
-        this.takeoverTimer = setTimeout(() => {
-          this.takeoverTimer = null;
-          if (this.takingOver || !this.painter) return;
-          if (feed.quality === "light" && this.fullscreen) {
-            // Reconnected while the user is watching it: get the sound back
-            void (Date.now() < upgradesPausedUntil ? this.takeOver() : this.upgrade(true));
-          } else if (feed.quality === "light") {
-            upgradeQueue.add(this);
-            runUpgrades();
-          } else if (!mseAutoplayRefused) {
-            void this.takeOver();
-          }
-        }, TAKEOVER_DELAY);
-        return;
+    // The light stream only makes sense on the canvas, from where the full one
+    // can take over. If it can't be shown there, start on the full one.
+    const qualities: FeedQuality[] = canPlayOnCanvas() ? ["light", "full"] : ["full"];
+    const streams = new Set<string>();
+    for (const quality of qualities) {
+      const feed = new RelayFeed(this.slug, { quality });
+      this.feed = feed;
+      const relayed = await feed.open();
+      if (gen !== this.gen) return; // superseded while we waited
+      if (relayed) {
+        liveTimings.answered(feed.answeredAt);
+        serverAnswered();
+      } else if (lead?.session === this) {
+        lead.release(); // nothing here that the others would slow down
       }
+      const stream = relayed ? await feed.described() : null;
       if (gen !== this.gen) return;
-      this.closePainter();
-    }
+      if (stream) streams.add(stream);
 
-    if (!mseAutoplayRefused) {
-      if (await this.connectMSE(gen, relayed ? feed : null)) return;
-      if (gen !== this.gen) return;
+      if (relayed && canPlayOnCanvas() && !cantPlay("canvas", stream)) {
+        if (await this.connectCanvas(gen, feed)) {
+          this.takeOverSoon(feed);
+          return;
+        }
+        if (gen !== this.gen) return;
+        this.closePainter();
+      }
+      if (relayed && feed.quality === "light") {
+        feed.close();
+        continue;
+      }
+      if (!mseAutoplayRefused && !cantPlay("mse", stream)) {
+        if (await this.connectMSE(gen, relayed ? feed : null)) return;
+        if (gen !== this.gen) return;
+      }
+      break;
     }
     this.teardown();
 
@@ -814,9 +842,28 @@ export class StreamSession {
     this.idle = false;
     if (await this.connectWebRTC(gen)) return;
     if (gen !== this.gen) return;
+    // Nothing worked, so what was given up on earlier gets another chance
+    for (const stream of streams) forgetCantPlay(stream);
 
     this.teardown();
     this.scheduleRetry();
+  }
+
+  /** Live on the canvas: next comes the full stream, or the video element. */
+  private takeOverSoon(feed: RelayFeed): void {
+    this.takeoverTimer = setTimeout(() => {
+      this.takeoverTimer = null;
+      if (this.takingOver || !this.painter) return;
+      if (feed.quality === "light" && this.fullscreen) {
+        // Reconnected while the user is watching it: get the sound back
+        void (Date.now() < upgradesPausedUntil ? this.takeOver() : this.upgrade(true));
+      } else if (feed.quality === "light") {
+        upgradeQueue.add(this);
+        runUpgrades();
+      } else if (!mseAutoplayRefused && !cantPlay("mse", feed.stream)) {
+        void this.takeOver();
+      }
+    }, TAKEOVER_DELAY);
   }
 
   /**
@@ -840,7 +887,7 @@ export class StreamSession {
    * `fromTap` is the user opening this camera, so it starts at once instead
    * of waiting for the next keyframe.
    */
-  async upgrade(fromTap = false): Promise<"done" | "too-slow" | "gone"> {
+  async upgrade(fromTap = false): Promise<"done" | "too-slow" | "cant-play" | "gone"> {
     const { gen } = this;
     if (!this.painter || this.takingOver) return "gone";
     this.takingOver = true;
@@ -853,16 +900,21 @@ export class StreamSession {
     }, UPGRADE_TIMEOUT);
     watchForCrowding();
 
+    // The first bytes say what it is. A tap can't wait for them.
+    const stream = fromTap ? null : (await opening) ? await full.described() : null;
+    const current = () => gen === this.gen && id === this.upgradeId;
     let ok = false;
-    if (!mseAutoplayRefused || fromTap) ok = await this.connectMSE(gen, full, opening);
-    if (!ok && gen === this.gen && mseAutoplayRefused && !fromTap && (await opening)) {
-      if (gen === this.gen && id === this.upgradeId) {
+    const tryMse = (!mseAutoplayRefused && !cantPlay("mse", stream)) || fromTap;
+    if (tryMse && current()) ok = await this.connectMSE(gen, full, opening);
+    const mseIsOut = mseAutoplayRefused || cantPlay("mse", full.stream);
+    if (!ok && mseIsOut && !fromTap && !cantPlay("canvas", full.stream) && (await opening)) {
+      if (current()) {
         this.releaseVideo();
         ok = await this.connectCanvas(gen, full);
       }
     }
     clearTimeout(deadline);
-    if (gen !== this.gen || id !== this.upgradeId) return "gone";
+    if (!current()) return "gone";
     this.takingOver = false;
     if (ok) {
       upgraded.add(this);
@@ -873,7 +925,8 @@ export class StreamSession {
     this.nextFeed = null;
     // Opened by the user: the light stream has sound too, usually
     if (fromTap || this.fullscreen) void this.takeOver();
-    return "too-slow";
+    const out = cantPlay("mse", full.stream) && cantPlay("canvas", full.stream);
+    return out ? "cant-play" : "too-slow";
   }
 
   private scheduleRetry(): void {
@@ -892,7 +945,7 @@ export class StreamSession {
     }
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      void this.connect();
+      void this.connect(true);
     }, delay);
   }
 
@@ -958,6 +1011,7 @@ export class StreamSession {
       Math.round(RelayFeed.totalBytes / 1024),
       this.ws !== null || method === "webrtc",
     );
+    liveTimings.playing(this.slug, method ?? "", this.feed?.codec ?? null);
     noteConnection();
     cameraLive();
     if (this.live) return; // a takeover: it has been live all along
@@ -993,10 +1047,34 @@ export class StreamSession {
         resolved = true;
         if (this.pendingFail === fail) this.pendingFail = null;
         this.clearTimer("attemptTimer");
+        if (pictureTimer) clearTimeout(pictureTimer);
+        if (!ok) stopLooking();
         resolve(ok);
       };
       const fail = () => finish(false);
       this.pendingFail = fail;
+      let pictureSeen = false;
+      let pictureTimer: ReturnType<typeof setTimeout> | null = null;
+      /** It has the video but doesn't show it, so it never will. */
+      const cannotPlay = (why: string) => {
+        if (stale() || showing()) return broken();
+        if (!this.ws) noteCantPlay("mse", feed?.stream ?? null);
+        liveTimings.dropped(this.slug, feed?.codec ?? null, `video player: ${why}`);
+        fail();
+      };
+      const expectPicture = () => {
+        if (pictureSeen || pictureTimer || autoplayBlocked) return;
+        const wait = cantPlay("canvas", feed?.stream ?? null) ? NO_PICTURE_AFTER_ERROR_MS : NO_PICTURE_MS;
+        const armedAt = Date.now();
+        pictureTimer = setTimeout(() => {
+          pictureTimer = null;
+          if (stale() || pictureSeen || resolved) return;
+          // In the background, or asleep meanwhile: that says nothing
+          if (!visibleFor(wait) || Date.now() - armedAt > wait + 500) return expectPicture();
+          // Paused is not its fault: the browser hasn't let it start
+          if (!video.paused || video.error) cannotPlay("no picture");
+        }, wait);
+      };
       const takeover = this.takingOver;
       const showing = () => this.snapshot.method === "mse";
       const stale = () => gen !== this.gen || (resolved && !showing());
@@ -1024,9 +1102,10 @@ export class StreamSession {
         ms.addEventListener("sourceopen", () => r(), { once: true });
       });
 
-      ms.addEventListener("error", () => {
-        if (!stale()) fail();
-      });
+      // The decoder gave up
+      video.onerror = () => {
+        if (!stale() && video.error) cannotPlay(`error ${video.error.code}`);
+      };
 
       let sourceBuffer: SourceBuffer | null = null;
       let queue: Uint8Array<ArrayBuffer>[] = [];
@@ -1085,6 +1164,7 @@ export class StreamSession {
           const timing = fragmentTiming(data);
           if (timing) keyframes.push(timing.decodeTime / videoScale);
           if (keyframes.length > 64) keyframes.shift();
+          expectPicture();
         }
         queue.push(data);
         queuedBytes += data.length;
@@ -1104,6 +1184,7 @@ export class StreamSession {
           lastSeekAt = now;
           video.currentTime = edge - LIVE_EDGE_MARGIN;
         } else if (!video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+          if (takeover && !pictureSeen) return; // don't cover the one there is
           if (takeover && !this.ws && feed && feed.lag > this.liveLag) {
             keptUpSince = null; // at the end of the buffer, but not live yet
             return;
@@ -1215,11 +1296,15 @@ export class StreamSession {
         feed.attach(sink);
       });
 
-      video.onplaying = () => {
+      // Playing isn't enough (see picture-check.ts)
+      const stopLooking = whenPictureShows(video, () => {
+        pictureSeen = true;
         if (stale() || takeover) return;
         finish(true);
         this.markLive(gen, "mse");
-      };
+      });
+      this.stopLooking?.();
+      this.stopLooking = stopLooking;
 
       // Asked for before there is any data, so a refusal comes right away
       video.play().catch((err: unknown) => {
@@ -1238,13 +1323,18 @@ export class StreamSession {
 
       // Buffer management, stall watchdog, playback rate catchup
       let lastPos = -1;
+      let lastFrames: number | null = -1;
       let lastProgressAt = Date.now();
       this.trimTimer = setInterval(() => {
         if (stale() || !sourceBuffer) return;
 
         const now = Date.now();
-        if (video.paused || video.currentTime !== lastPos) {
+        // The clock alone may just be the sound going on
+        const frames = framesShown(video);
+        const moving = video.currentTime !== lastPos && (frames === null || frames !== lastFrames);
+        if (video.paused || moving || document.visibilityState === "hidden") {
           lastPos = video.currentTime;
+          lastFrames = frames;
           lastProgressAt = now;
         } else if (now - lastProgressAt > STALL_TIMEOUT_MS && (showing() || takeover)) {
           return broken();
@@ -1294,14 +1384,24 @@ export class StreamSession {
           painter.close();
           feed.detach(painter);
           if (replacing) canvas.remove();
-          else if (gen === this.gen) canvasFailed = true;
         }
         resolve(ok);
       };
       const fail = () => settle(false);
       this.pendingFail = fail;
       this.clearTimer("attemptTimer");
-      this.attemptTimer = setTimeout(fail, replacing ? UPGRADE_TIMEOUT : CANVAS_TIMEOUT);
+      this.attemptTimer = setTimeout(
+        () => {
+          if (painter.gotNothingFor(NO_PICTURE_MS) && visibleFor(CANVAS_TIMEOUT)) cannotPlay("no picture");
+          else fail();
+        },
+        replacing ? UPGRADE_TIMEOUT : CANVAS_TIMEOUT,
+      );
+      const cannotPlay = (why: string) => {
+        noteCantPlay("canvas", feed.stream);
+        liveTimings.dropped(this.slug, feed.codec, `picture decoder: ${why}`);
+        fail();
+      };
 
       const painter = new CanvasPlayer(
         canvas,
@@ -1320,9 +1420,9 @@ export class StreamSession {
         },
         (reason) => {
           if (gen !== this.gen) return;
-          if (reason === "error" && ++decoderErrors >= MAX_DECODER_ERRORS) canvasFailed = true;
           if (painting) this.onDrop(gen);
-          else fail();
+          else if (reason === "ended") fail();
+          else cannotPlay(reason === "flat" ? "empty picture" : "error");
         },
         () => !replacing || feed.lag < this.liveLag,
       );
@@ -1404,11 +1504,18 @@ export class StreamSession {
             }
           };
 
-          video.onplaying = () => {
-            if (gen !== this.gen) return;
-            finish(true);
-            this.markLive(gen, "webrtc");
-          };
+          // Sound alone also counts as playing, so wait for a picture. This
+          // is the last way there is, so a flat one will do.
+          this.stopLooking?.();
+          this.stopLooking = whenPictureShows(
+            video,
+            () => {
+              if (gen !== this.gen) return;
+              finish(true);
+              this.markLive(gen, "webrtc");
+            },
+            true,
+          );
 
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
@@ -1432,7 +1539,7 @@ export class StreamSession {
           if (gen !== this.gen) return;
           // go2rtc answered — now allow for ICE/DTLS and the first keyframe
           handshakeDone = true;
-          armTimeout(autoplayBlocked ? AUTOPLAY_BLOCKED_TIMEOUT : MEDIA_TIMEOUT);
+          armTimeout(autoplayBlocked ? AUTOPLAY_BLOCKED_TIMEOUT : WEBRTC_PICTURE_MS);
         } catch {
           if (gen === this.gen) fail();
         }

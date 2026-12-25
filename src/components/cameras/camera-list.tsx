@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { CameraForm } from "./camera-form";
+import { useCameraHealth } from "@/hooks/use-camera-health";
 import type { Camera, CameraFormData } from "@/types/camera";
 
 interface CameraListProps {
@@ -35,6 +36,7 @@ export function CameraList({
   reorderMode,
   onMove,
 }: CameraListProps) {
+  const health = useCameraHealth();
   if (cameras.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center px-4">
@@ -92,6 +94,19 @@ export function CameraList({
                         Snap
                       </span>
                     )}
+                    {camera.enabled && health[camera.slug]?.codec && (
+                      <span className="text-[10px] text-muted-foreground">
+                        {health[camera.slug].codec}
+                      </span>
+                    )}
+                    {camera.enabled && !camera.hasSubStream && (
+                      <span className="text-[10px] text-amber-500">No sub stream</span>
+                    )}
+                    {camera.enabled &&
+                      camera.hasSubStream &&
+                      health[camera.slug]?.light === "down" && (
+                        <span className="text-[10px] text-amber-500">Sub stream not working</span>
+                      )}
                   </div>
                 )}
               </div>

@@ -17,6 +17,7 @@ import {
   videoDescription,
   videoTrackId,
 } from "@/lib/fmp4";
+import { lookAt } from "@/lib/picture-check";
 import type { FeedSink } from "@/lib/relay-feed";
 
 // Decoder this many frames behind outside start-up: skip to a keyframe
@@ -25,6 +26,9 @@ const MAX_DECODE_QUEUE = 180;
 // While more than this is still waiting to be decoded, the frames coming out
 // are the opening backlog — painting them only delays getting to live
 const CATCHING_UP_QUEUE = 3;
+
+// Frames that are one flat color, for this long, are no picture
+const FLAT_MS = 1000;
 
 export function canPlayOnCanvas(): boolean {
   return typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined";
@@ -40,12 +44,20 @@ export class CanvasPlayer implements FeedSink {
   private closed = false;
   /** When a new frame was last painted (ms epoch) */
   lastPaintAt = 0;
+  private decodingSince: number | null = null;
+  private decoded = false;
+  private flatSince: number | null = null;
+
+  /** Given video for this long, the decoder has not returned a single frame */
+  gotNothingFor(ms: number): boolean {
+    return !this.decoded && this.decodingSince !== null && Date.now() - this.decodingSince > ms;
+  }
 
   constructor(
     readonly canvas: HTMLCanvasElement,
     private readonly onFirstPaint: () => void,
     /** Stopped for good: the stream ended, or the decoder can't play it */
-    private readonly onStop: (reason: "ended" | "error") => void,
+    private readonly onStop: (reason: "ended" | "error" | "flat") => void,
     /** Holds painting back while false (video that isn't live yet) */
     private readonly canShow: () => boolean = () => true,
   ) {}
@@ -58,7 +70,10 @@ export class CanvasPlayer implements FeedSink {
     this.scale = trackTimescales(init).get(this.track) ?? 90000;
     try {
       this.decoder = new VideoDecoder({
-        output: (frame) => this.onFrame(frame),
+        output: (frame) => {
+          this.decoded = true;
+          this.onFrame(frame);
+        },
         error: () => this.fail(),
       });
       this.decoder.configure({ codec, description, optimizeForLatency: true });
@@ -77,6 +92,7 @@ export class CanvasPlayer implements FeedSink {
     const timing = fragmentTiming(data);
     const payload = fragmentPayload(data);
     if (!timing || !payload || timing.samples !== 1) return this.fail();
+    this.decodingSince ??= Date.now();
     try {
       this.decoder.decode(
         new EncodedVideoChunk({
@@ -127,6 +143,11 @@ export class CanvasPlayer implements FeedSink {
     if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight;
     canvas.getContext("2d")?.drawImage(frame, 0, 0, canvas.width, canvas.height);
     frame.close();
+    if (this.lastPaintAt === 0 && lookAt(canvas) === "flat") {
+      this.flatSince ??= Date.now();
+      if (Date.now() - this.flatSince > FLAT_MS) this.onStop("flat");
+      return;
+    }
     const first = this.lastPaintAt === 0;
     this.lastPaintAt = Date.now();
     if (first) this.onFirstPaint();

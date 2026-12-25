@@ -19,7 +19,7 @@ export function LiveView({ initialCameras }: LiveViewProps) {
   return (
     <div {...pull.handlers}>
       <PullIndicator {...pull} />
-      <CameraGrid cameras={cameras} />
+      <CameraGrid cameras={cameras.filter((camera) => camera.enabled)} />
     </div>
   );
 }

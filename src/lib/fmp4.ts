@@ -189,6 +189,171 @@ export function videoDescription(init: Bytes): Uint8Array | null {
   }
 }
 
+/** The video track's decoder configuration box within an init segment. */
+function configBox(view: DataView): { path: number[]; box: Box } | null {
+  const moov = topLevel(view, "moov");
+  if (!moov) return null;
+  for (const trak of boxes(view, moov.start + 8, moov.start + moov.size)) {
+    if (trak.type !== "trak") continue;
+    const mdia = child(view, trak, "mdia");
+    const minf = mdia && child(view, mdia, "minf");
+    const stbl = minf && child(view, minf, "stbl");
+    const stsd = stbl && child(view, stbl, "stsd");
+    if (!stsd) continue;
+    const entry = stsd.start + 16;
+    const end = Math.min(entry + view.getUint32(entry), stsd.start + stsd.size);
+    for (const box of boxes(view, entry + 8 + 78, end)) {
+      if (box.type !== "avcC" && box.type !== "hvcC") continue;
+      const parents = [moov, trak, mdia, minf, stbl, stsd].map((b) => b.start);
+      return { path: [...parents, entry], box };
+    }
+  }
+  return null;
+}
+
+/** The NAL units of a sample (4-byte lengths, as go2rtc writes them). */
+function nalUnits(sample: Uint8Array): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  const view = viewOf(sample);
+  for (let off = 0; off + 4 < sample.length; ) {
+    const size = view.getUint32(off);
+    if (size === 0 || off + 4 + size > sample.length) break;
+    out.push(sample.subarray(off + 4, off + 4 + size));
+    off += 4 + size;
+  }
+  return out;
+}
+
+const concat = (parts: Uint8Array[]): Uint8Array<ArrayBuffer> => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+};
+const u16 = (n: number) => new Uint8Array([n >> 8, n & 0xff]);
+const hex2 = (n: number) => n.toString(16).padStart(2, "0");
+const includes = (data: Uint8Array, part: Uint8Array) => {
+  outer: for (let i = 0; i + part.length <= data.length; i++) {
+    for (let k = 0; k < part.length; k++) if (data[i + k] !== part[k]) continue outer;
+    return true;
+  }
+  return false;
+};
+
+/** An avcC record for these parameter sets, and the codec string. */
+function avcConfig(sps: Uint8Array[], pps: Uint8Array[]) {
+  const [profile, compat, level] = sps[0].subarray(1, 4);
+  const record = concat([
+    new Uint8Array([1, profile, compat, level, 0xff, 0xe0 | sps.length]),
+    ...sps.flatMap((s) => [u16(s.length), s]),
+    new Uint8Array([pps.length]),
+    ...pps.flatMap((s) => [u16(s.length), s]),
+  ]);
+  return { record, codec: `avc1.${hex2(profile)}${hex2(compat)}${hex2(level)}`.toUpperCase().replace("AVC", "avc") };
+}
+
+/** An hvcC record: the old one with new parameter sets and their profile. */
+function hevcConfig(old: Uint8Array, sets: [number, Uint8Array[]][]) {
+  const sps = sets.find(([type]) => type === 33)![1][0];
+  // Without the emulation prevention bytes (00 00 03)
+  const raw: number[] = [];
+  for (let i = 0; i < sps.length && raw.length < 16; i++) {
+    const n = raw.length;
+    if (sps[i] === 3 && n >= 2 && raw[n - 1] === 0 && raw[n - 2] === 0) continue;
+    raw.push(sps[i]);
+  }
+  const head = old.slice(0, 23);
+  head.set(raw.slice(3, 15), 1); // profile, compatibility, constraints, level
+  head[22] = sets.length;
+  const record = concat([
+    head,
+    ...sets.flatMap(([type, units]) => [
+      new Uint8Array([0x80 | type]),
+      u16(units.length),
+      ...units.flatMap((u) => [u16(u.length), u]),
+    ]),
+  ]);
+  const [ptl, ...rest] = head.subarray(1, 13);
+  let compat = 0;
+  for (let i = 0; i < 32; i++) if ((rest[i >> 3] >> (7 - (i & 7))) & 1) compat += 2 ** i;
+  const constraints = [...rest.slice(4, 10)];
+  while (constraints.length > 0 && constraints.at(-1) === 0) constraints.pop();
+  const codec = [
+    "hvc1",
+    ["", "A", "B", "C"][ptl >> 6] + (ptl & 31),
+    compat.toString(16).toUpperCase(),
+    (ptl & 32 ? "H" : "L") + rest[10],
+    ...constraints.map((c) => c.toString(16).toUpperCase()),
+  ].join(".");
+  return { record, codec };
+}
+
+/**
+ * The parameter set units in a sample, if any. Most cameras repeat them with
+ * every keyframe, but not all do.
+ */
+export function parameterSets(fragment: Uint8Array, h265: boolean): Uint8Array[] {
+  const sample = fragmentPayload(fragment);
+  if (!sample) return [];
+  return nalUnits(sample).filter((u) => {
+    const type = h265 ? (u[0] >> 1) & 0x3f : u[0] & 0x1f;
+    return h265 ? type >= 32 && type <= 34 : type === 7 || type === 8;
+  });
+}
+
+/**
+ * Make an init segment describe the video that actually comes: cameras that
+ * don't announce their picture parameters up front get made-up ones from
+ * go2rtc, and some announce others than they send. Desktop browsers notice
+ * the real ones inside the video; iPhones go by the description and show
+ * nothing. `units` are the parameter sets seen in the stream.
+ *
+ * Returns null if nothing has to change.
+ */
+export function correctInit(
+  init: Uint8Array,
+  units: Uint8Array[],
+): { init: Uint8Array<ArrayBuffer>; codec: string } | null {
+  try {
+    const view = viewOf(init);
+    const found = configBox(view);
+    if (!found) return null;
+    const { box, path } = found;
+    const old = init.subarray(box.start + 8, box.start + box.size);
+    const avc = box.type === "avcC";
+    const typeOf = (u: Uint8Array) => (avc ? u[0] & 0x1f : (u[0] >> 1) & 0x3f);
+    const sets = (avc ? [7, 8] : [32, 33, 34]).map((type): [number, Uint8Array[]] => {
+      const different: Uint8Array[] = [];
+      for (const u of units) {
+        if (typeOf(u) === type && !different.some((d) => d.length === u.length && includes(d, u))) {
+          different.push(u);
+        }
+      }
+      return [type, different];
+    });
+    if (sets.some(([, list]) => list.length === 0 || list.length > 16)) return null;
+    if (sets.every(([, list]) => list.every((u) => includes(old, u)))) return null;
+
+    const { record, codec } = avc ? avcConfig(sets[0][1], sets[1][1]) : hevcConfig(old, sets);
+    const out = concat([
+      init.subarray(0, box.start + 8),
+      record,
+      init.subarray(box.start + box.size),
+    ]);
+    const grown = record.length - old.length;
+    const outView = viewOf(out);
+    for (const start of [...path, box.start]) {
+      outView.setUint32(start, outView.getUint32(start) + grown);
+    }
+    return { init: out, codec };
+  } catch {
+    return null;
+  }
+}
+
 export interface FragmentTiming {
   track: number;
   /** Decode time of the first sample, in the track's timescale */

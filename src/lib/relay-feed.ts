@@ -11,9 +11,11 @@ import {
   Fmp4Splitter,
   fragmentStartsWithKeyframe,
   takeStamp,
+  videoDescription,
   videoTrackId,
 } from "@/lib/fmp4";
 import { CONNECTION_PROBE } from "@/lib/live-timings";
+import { streamId } from "@/lib/playable";
 import { restoreSession } from "@/lib/session";
 
 export interface FeedSink {
@@ -133,6 +135,10 @@ export class RelayFeed {
   answeredAt = 0;
   private mime = "";
   private init: Uint8Array<ArrayBuffer> | null = null;
+  private onDescribed: () => void = () => {};
+  private readonly whenDescribed = new Promise<void>((r) => (this.onDescribed = r));
+  /** What kind of video this is (see playable.ts), once it is known */
+  stream: string | null = null;
   private track: number | null = null;
   private recent: Uint8Array<ArrayBuffer>[] | null = [];
   private ended = false;
@@ -173,7 +179,11 @@ export class RelayFeed {
 
   private async request(): Promise<{ res: Response; askedAt: number; answeredAt: number }> {
     const { signal } = this.controller;
-    const early = this.options.quality === "light" ? takeEarlyRequest(this.slug) : null;
+    let early = takeEarlyRequest(this.slug);
+    if (early && this.options.quality !== "light") {
+      early.abort.abort(); // asked for the light stream
+      early = null;
+    }
     if (early) signal.addEventListener("abort", () => early.abort.abort());
     let first = early?.response;
     let renewed = false;
@@ -195,6 +205,18 @@ export class RelayFeed {
       }
       first = undefined;
     }
+  }
+
+  /** What kind of video comes; null if it ended before saying so. */
+  async described(): Promise<string | null> {
+    await this.whenDescribed;
+    return this.stream;
+  }
+
+  /** For people: "H.264" and the like */
+  get codec(): string | null {
+    if (/hvc1|hev1/.test(this.mime)) return "H.265";
+    return /avc1/.test(this.mime) ? "H.264" : null;
   }
 
   /** Send everything since the last keyframe, and all that follows, to `sink`. */
@@ -219,6 +241,7 @@ export class RelayFeed {
   close(): void {
     this.sinks.clear();
     this.recent = null;
+    this.onDescribed();
     this.controller.abort();
   }
 
@@ -236,6 +259,7 @@ export class RelayFeed {
     }
     openStreams--;
     this.ended = true;
+    this.onDescribed();
     for (const sink of [...this.sinks]) sink.onEnd();
   }
 
@@ -248,6 +272,8 @@ export class RelayFeed {
     if (!this.init) {
       this.init = unit;
       this.track = videoTrackId(unit);
+      this.stream = streamId(this.mime, videoDescription(unit));
+      this.onDescribed();
       for (const sink of [...this.sinks]) sink.onInit(this.mime, unit);
       return;
     }
