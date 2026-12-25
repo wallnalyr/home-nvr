@@ -47,6 +47,12 @@ export interface CameraHealth {
   restartAttempts: number; // escalation counter (reset on recovery)
 }
 
+/** What /api/system/camera-health adds about a camera's live video. */
+export interface CameraStreams {
+  codec: string | null; // of the main stream
+  light: "ready" | "down" | "none"; // the sub stream
+}
+
 // Use globalThis to survive hot reloads in development
 const globalForWarmer = globalThis as unknown as {
   __snapshotCache?: Map<string, CachedSnapshot>;

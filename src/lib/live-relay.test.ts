@@ -26,7 +26,7 @@ function box(type: string, ...payload: Buffer[]): Buffer {
   return Buffer.concat([u32(8 + body.length), Buffer.from(type, "latin1"), body]);
 }
 
-function trak(id: number, handler: string, scale: number): Buffer {
+function trak(id: number, handler: string, scale: number, ...more: Buffer[]): Buffer {
   return box(
     "trak",
     box("tkhd", u32(0, 0, 0, id, 0)),
@@ -34,6 +34,7 @@ function trak(id: number, handler: string, scale: number): Buffer {
       "mdia",
       box("mdhd", u32(0, 0, 0, scale, 0, 0)),
       box("hdlr", u32(0, 0), Buffer.from(handler, "latin1"), u32(0, 0, 0)),
+      ...more,
     ),
   );
 }
@@ -43,7 +44,13 @@ const INIT = Buffer.concat([
   box("moov", trak(1, "vide", 90000), trak(2, "soun", 16000)),
 ]);
 
-function fragment(track: number, time: number, key: boolean, size = 16): Buffer {
+function fragment(
+  track: number,
+  time: number,
+  key: boolean,
+  size = 16,
+  sample = Buffer.alloc(size),
+): Buffer {
   const moof = box(
     "moof",
     box("mfhd", u32(0, 1)),
@@ -51,10 +58,10 @@ function fragment(track: number, time: number, key: boolean, size = 16): Buffer 
       "traf",
       box("tfhd", u32(0x020000, track)),
       box("tfdt", u32(0x01000000, Math.floor(time / 2 ** 32), time % 2 ** 32)),
-      box("trun", u32(0x000205, 1, 0, key ? 0x02000000 : 0x01010000, size)),
+      box("trun", u32(0x000205, 1, 0, key ? 0x02000000 : 0x01010000, sample.length)),
     ),
   );
-  return Buffer.concat([moof, box("mdat", Buffer.alloc(size))]);
+  return Buffer.concat([moof, box("mdat", sample)]);
 }
 
 // A stream that has been running for hours
@@ -69,7 +76,7 @@ class FakeGo2rtc {
   sockets: Socket[] = [];
   connections = 0;
 
-  constructor() {
+  constructor(private readonly init = INIT) {
     this.server = createServer();
     this.server.on("upgrade", (req, socket: Socket) => {
       const accept = createHash("sha1")
@@ -83,7 +90,7 @@ class FakeGo2rtc {
       this.sockets.push(socket);
       socket.on("error", () => {});
       this.send('{"type":"mse","value":"video/mp4; codecs=\\"avc1.640029,mp4a.40.2\\""}');
-      this.send(INIT);
+      this.send(this.init);
     });
   }
 
@@ -131,8 +138,8 @@ describe("LiveRelay", () => {
   let go2rtc: FakeGo2rtc;
   let relay: LiveRelay;
 
-  async function setup() {
-    go2rtc = new FakeGo2rtc();
+  async function setup(init = INIT) {
+    go2rtc = new FakeGo2rtc(init);
     relay = new LiveRelay("front", await go2rtc.listen());
     await tick(80);
   }
@@ -171,6 +178,38 @@ describe("LiveRelay", () => {
     // Sound came in about 100 ms after the keyframe and stays there (16 kHz)
     expect(got[1].time).toBeGreaterThan(1300);
     expect(got[1].time).toBeLessThan(4000);
+  });
+
+  it("corrects a description that go2rtc made up, also for who is watching", async () => {
+    // go2rtc's stand-in parameters, for a camera that announces none
+    const madeUp = Buffer.from("0142000affe100076742000af841a201000468ce3880", "hex");
+    const entry = box("avc1", Buffer.alloc(78), box("avcC", madeUp));
+    const stsd = box("minf", box("stbl", box("stsd", u32(0, 1), entry)));
+    await setup(Buffer.concat([box("ftyp", u32(0)), box("moov", trak(1, "vide", 90000, stsd))]));
+    const units = (...hex: string[]) =>
+      Buffer.concat(hex.flatMap((h) => [u32(h.length / 2), Buffer.from(h, "hex")]));
+    const [sps, pps] = ["6742c01fda014016e84000", "68ce3c80"];
+    const key = (n: number, sample: ReturnType<typeof units>) => fragment(1, START + n * 6000, true, 0, sample);
+
+    go2rtc.send(key(0, units("6588822262")));
+    await tick();
+    const early = relay.attach()!;
+    expect(early.mime).toContain("avc1.640029");
+    const got = collect(early);
+    go2rtc.send(key(1, units(sps, pps, "6588822262")));
+    await tick();
+    expect(got).toHaveLength(1);
+    expect(relay.stats.viewers).toBe(0); // sent back for the right description
+    const viewer = relay.attach()!;
+    expect(viewer.mime).toBe('video/mp4; codecs="avc1.42C01F,mp4a.40.2"');
+    const first = Buffer.from((await viewer.read())!);
+    expect(first.includes(Buffer.from(sps, "hex"))).toBe(true);
+    expect(first.includes(Buffer.from("6742000af841a2", "hex"))).toBe(false);
+    // Once is enough
+    go2rtc.send(key(2, units(sps, pps, "6588822262")));
+    await tick();
+    expect(relay.stats.viewers).toBe(1);
+    viewer.close();
   });
 
   it("follows live after the backlog, and forgets a viewer that leaves", async () => {

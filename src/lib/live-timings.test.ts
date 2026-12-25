@@ -36,16 +36,16 @@ describe("LiveTimings", () => {
   it("keeps waiting through a retry, and ignores drops much later", () => {
     const { t, last } = recorder();
     t.ask("a", 0, null);
-    t.ask("a", 1000, null);
-    t.live("a", 1300, "full", 1);
-    t.live("a", 1900, "full", 1);
-    expect(last()).toMatchObject({ kind: "return", cameras: 1, live: [1300], full: [1300] });
+    t.ask("a", 5000, null, { again: true });
+    t.live("a", 5300, "full", 1);
+    t.live("a", 5900, "full", 1);
+    expect(last()).toMatchObject({ kind: "return", cameras: 1, live: [5300], full: [5300] });
   });
 
   it("tells a slow connection from a view that was left early", () => {
     const { t, last } = recorder();
-    t.ask("a", 60, 10, true);
-    t.ask("b", 61, 10, true);
+    t.ask("a", 60, 10, { saved: true });
+    t.ask("b", 61, 10, { saved: true });
     t.answered(2900);
     t.answered(3000);
     t.live("a", 3100, "light", 1);
@@ -59,5 +59,20 @@ describe("LiveTimings", () => {
     });
     t.live("b", 12000, "full", 1);
     expect(last()).toMatchObject({ full: [5000, 12000] });
+  });
+
+  it("keeps one opening while a dead camera keeps trying, and says what failed", () => {
+    const { t, last } = recorder();
+    t.ask("a", 100, 10);
+    t.ask("dead", 101, 10);
+    t.dropped("a", "H.265", "video player: no picture");
+    expect(last()).toMatchObject({ live: [], dropped: ["camera 1, H.265, video player: no picture"] });
+    t.ask("dead", 3000, 10, { again: true });
+    t.live("a", 3400, "full", 1, true);
+    t.playing("a", "webrtc", null);
+    // A camera that drops out later and comes back is no new opening
+    t.ask("a", 20000, 10, { again: true });
+    t.live("a", 20100, "full", 1);
+    expect(last()).toMatchObject({ kind: "open", cameras: 2, live: [3400], direct: 1, how: ["WebRTC"] });
   });
 });

@@ -23,6 +23,10 @@ export interface LiveOpening {
   light: number;
   /** Cameras that had to use go2rtc directly, because the relay didn't answer */
   direct?: number;
+  /** How each camera was played, in the order they were asked for */
+  how?: string[];
+  /** Tries that were given up, and why: "camera 2, H.265, video player: ..." */
+  dropped?: string[];
   /** Moves to full quality that were given up as too slow */
   tooSlow?: number;
   /** When live view was left, if that was before all were at full quality */
@@ -55,9 +59,17 @@ export class LiveTimings {
 
   /**
    * A camera starts connecting. `page` is when the page began to arrive, for
-   * the first opening after a page load that started in the foreground.
+   * the first opening after a page load that started in the foreground. A
+   * camera that is only trying again belongs to the opening it is still
+   * missing from, however long that takes, and to none if it was live before.
    */
-  ask(slug: string, now: number, page: number | null, saved = false): void {
+  ask(
+    slug: string,
+    now: number,
+    page: number | null,
+    { saved = false, again = false }: { saved?: boolean; again?: boolean } = {},
+  ): void {
+    if (again && this.current) return;
     if (!this.current || now - this.lastAskAt > SAME_OPENING_MS) {
       const fresh = !this.loaded && page !== null;
       this.loaded = true;
@@ -97,6 +109,33 @@ export class LiveTimings {
       current.lookup = Math.round(lookupEnd);
       current.connected = Math.round(connectEnd);
     });
+  }
+
+  private number(slug: string): number {
+    return [...this.counted].indexOf(slug) + 1;
+  }
+
+  /** How a camera is being played now. Follows live(). */
+  playing(slug: string, method: string, codec: string | null): void {
+    this.note((current) => {
+      const n = this.number(slug);
+      if (n === 0) return;
+      current.how ??= [];
+      while (current.how.length < n) current.how.push("");
+      current.how[n - 1] = method === "webrtc" ? "WebRTC" : [codec, method].filter(Boolean).join(" ");
+    });
+  }
+
+  /** A way of playing a camera was given up. */
+  dropped(slug: string, codec: string | null, why: string): void {
+    const { current } = this;
+    const n = this.number(slug);
+    if (!current || n === 0) return;
+    const line = [`camera ${n}`, codec, why].filter(Boolean).join(", ");
+    current.dropped ??= [];
+    if (current.dropped.length < 8 && !current.dropped.includes(line)) current.dropped.push(line);
+    // Worth keeping even if no camera gets live
+    this.save(current);
   }
 
   /** A camera's full stream didn't get going in time. */

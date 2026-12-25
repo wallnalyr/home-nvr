@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { fragmentStartsWithKeyframe, videoTrackId } from "./fmp4";
+import {
+  correctInit,
+  fragmentStartsWithKeyframe,
+  parameterSets,
+  videoDescription,
+  videoTrackId,
+} from "./fmp4";
 
 function box(type: string, ...payload: Uint8Array[]): Uint8Array {
   const len = 8 + payload.reduce((n, p) => n + p.length, 0);
@@ -100,5 +106,76 @@ describe("videoTrackId", () => {
   it("returns null without a video track or moov", () => {
     expect(videoTrackId(init(trak(1, "soun")))).toBeNull();
     expect(videoTrackId(box("moof", u32(0)).buffer as ArrayBuffer)).toBeNull();
+  });
+});
+
+describe("correctInit", () => {
+  const bytes = (hex: string) => new Uint8Array(hex.match(/../g)!.map((x) => parseInt(x, 16)));
+  const u16 = (n: number) => new Uint8Array([n >> 8, n & 255]);
+  const cat = (...parts: Uint8Array[]) => new Uint8Array(parts.flatMap((p) => [...p]));
+  // What go2rtc makes up for a camera that announces no parameters: 176x144
+  const MADE_UP = bytes("0142000affe100076742000af841a201000468ce3880");
+  const SPS = bytes("6742c01fda014016e8400000030040000007a3c60ca8");
+  const PPS = bytes("68ce3c80");
+  const init = (type: string, config: Uint8Array) => {
+    const entry = box(type === "avcC" ? "avc1" : "hvc1", new Uint8Array(78), box(type, config), box("pasp", u32(1, 1)));
+    const trak = box(
+      "trak",
+      box("tkhd", u32(0, 0, 0, 1, 0)),
+      box(
+        "mdia",
+        box("hdlr", u32(0, 0, 0x76696465, 0, 0, 0)),
+        box("minf", box("stbl", box("stsd", u32(0, 1), entry), box("stts", u32(0, 0)))),
+      ),
+    );
+    return cat(box("ftyp", u32(1)), box("moov", box("mvhd", u32(0)), trak, box("mvex", u32(7))));
+  };
+  const sample = (...units: Uint8Array[]) =>
+    cat(
+      box("moof", u32(0)),
+      box("mdat", ...units.flatMap((u) => [u32(u.length), u])),
+    );
+  const IDR = bytes("6588822262");
+
+  it("replaces made-up H.264 parameters with the ones in the video", () => {
+    const sets = parameterSets(sample(SPS, PPS, IDR), false);
+    expect(sets).toEqual([SPS, PPS]);
+    const before = init("avcC", MADE_UP);
+    const after = correctInit(before, sets)!;
+    expect(after.codec).toBe("avc1.42C01F");
+    expect(videoDescription(after.init)).toEqual(
+      cat(bytes("0142c01fffe1"), u16(SPS.length), SPS, bytes("01"), u16(PPS.length), PPS),
+    );
+    // Still a well-formed file: everything around it is found as before
+    expect(videoTrackId(after.init)).toBe(1);
+    expect([...after.init].slice(-12)).toEqual([...before].slice(-12));
+    // Nothing left to do
+    expect(correctInit(after.init, sets)).toBeNull();
+  });
+
+  it("leaves a right description, or one it can't check, alone", () => {
+    const right = correctInit(init("avcC", MADE_UP), [SPS, PPS])!.init;
+    expect(correctInit(right, [SPS, PPS, SPS, PPS])).toBeNull();
+    expect(correctInit(init("avcC", MADE_UP), [SPS])).toBeNull();
+    expect(correctInit(init("avcC", MADE_UP), [])).toBeNull();
+    expect(correctInit(new Uint8Array(40), [SPS, PPS])).toBeNull();
+  });
+
+  it("does the same for H.265, with the real profile and level", () => {
+    const VPS = bytes("40010c01ffff022000000300900000030000030078");
+    // Main 10, level 4.0
+    const SPS265 = bytes("420101022000000300900000030000030078a003c08010e58d");
+    const PPS265 = bytes("4401c172b46240");
+    const old = new Uint8Array(23);
+    old[0] = 1;
+    old[21] = 0x0f;
+    const sets = parameterSets(sample(VPS, SPS265, PPS265, bytes("2601af")), true);
+    expect(sets).toHaveLength(3);
+    const { init: out, codec } = correctInit(init("hvcC", old), sets)!;
+    expect(codec).toBe("hvc1.2.4.L120.90");
+    const config = videoDescription(out)!;
+    expect(config[22]).toBe(3);
+    expect(config[21]).toBe(0x0f);
+    expect(config.length).toBe(23 + 3 * 5 + VPS.length + SPS265.length + PPS265.length);
   });
 });

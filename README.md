@@ -78,6 +78,8 @@ rtsp://admin:password@192.168.1.100:554/Streaming/Channels/101   # Main stream
 rtsp://admin:password@192.168.1.100:554/Streaming/Channels/102   # Sub stream
 ```
 
+Other brands use other paths. If the camera's app shows a separate address for a smaller stream, that is the sub stream.
+
 ## GPU Setup (Optional)
 
 For NVIDIA GPU acceleration, uncomment the GPU section in `docker-compose.yml` under the frigate service and ensure nvidia-container-toolkit is installed:
@@ -128,10 +130,12 @@ A video can only start at a keyframe, and go2rtc makes each new viewer wait for 
 
 - **Cost**: no decoding or re-encoding. Per camera, its own bitrate between the containers and one keyframe interval of video in memory (about 2 MB for 4 Mbps and a 4 s interval, 24 MB at most).
 - **In the browser**: the video goes live on a canvas first, which is quickest, and the normal video player takes over about a second later. Where the browser refuses to autoplay (iOS Low Power Mode), the canvas stays until you open the camera fullscreen, which also brings the sound.
-- **Sub stream**: a camera with a sub stream URL starts on that stream and moves to the main one while it plays: at once on the home network, one camera at a time elsewhere, and not at all while the connection is too slow for it. Away from home this makes the biggest difference, so set it for every camera (**Cameras** > the camera > RTSP URL (Sub Stream)). Its own keyframes are small, and it costs the server nothing extra since the camera makes it.
+- **Sub stream**: a camera with a sub stream URL starts on that stream and moves to the main one while it plays: at once on the home network, one camera at a time elsewhere, and not at all while the connection is too slow for it. Away from home this makes the biggest difference, so set it for every camera (**Cameras** > the camera > RTSP URL (Sub Stream)). Its own keyframes are small, and it costs the server nothing extra since the camera makes it. The **Cameras** list marks cameras without one, or whose sub stream doesn't work.
 - **Camera settings**: H.264 on both streams, and an I-frame interval of 1 to 2 seconds (frame rate × seconds; on Hikvision under Video/Audio > Video).
 - **Opening the app**: it opens from a copy of the live page saved on the device, so nothing but the video waits for the network. The copy holds camera names and settings, but no video or camera addresses, everything it asks for needs the login, and logging out deletes it. After an update of the server, the app shows the old version once more and the new one from the next opening.
-- **Slow anyway?** Settings > System shows how the last few openings went on that device, step by step. "connected" late means the phone took that long to reach the server at all, for example while Tailscale wakes up, which no app can shorten. "light start 0 of 4" means that no camera started on a sub stream.
+- **Slow anyway?** Settings > System shows how the last few openings went on that device, step by step. "connected" late means the phone took that long to reach the server at all, for example while Tailscale wakes up, which no app can shorten. "light start 0 of 4" means that no camera started on a sub stream. "played as" and "gave up on" say which kind of video it was, which player showed it, and why another one was dropped.
+- **LIVE means a picture**: a camera only counts as live once a frame of it is on the screen. If a player takes the video but shows nothing for 2 seconds, the app moves on to the next way (canvas, video player, WebRTC) and remembers for a day, on that device, what it can't play.
+- **Cameras that don't describe their video**: some cameras (seen with Aqara G100 and G410) leave the video's size and settings out of the RTSP announcement. go2rtc then fills in made-up ones, and iPhones and iPads go by those and show nothing. The relay replaces them with the real ones from the video itself.
 - **Fallback**: if the relay has nothing for a camera, the player connects to go2rtc directly, as before.
 - Use HTTPS with HTTP/2 (Traefik's default). Over plain HTTP, browsers allow only six connections, so only the first four cameras use the relay.
 

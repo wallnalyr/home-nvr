@@ -200,6 +200,10 @@ export function CameraForm({
             placeholder="rtsp://user:pass@192.168.1.100:554/stream2"
             className="h-11"
           />
+          <p className="text-xs text-muted-foreground">
+            The camera&apos;s smaller stream. Live view starts on it, which makes
+            it much quicker away from home. Frigate also uses it for detection.
+          </p>
         </div>
 
         <div className="flex items-center justify-between">
