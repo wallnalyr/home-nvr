@@ -83,3 +83,27 @@ describe("LiveLadder", () => {
     expect(ladder(["cam"], false, false).getSnapshot().mode).toBe("jsmpeg");
   });
 });
+
+describe("LiveLadder, when the browser doesn't play by itself", () => {
+  it("never takes a lower quality for it, and starts over at the first touch", () => {
+    const l = ladder();
+    l.touched();
+    expect(l.getSnapshot()).toEqual({ mode: "mse", stream: "cam" });
+    l.failed("not-allowed", true);
+    expect(l.getSnapshot()).toEqual({ mode: "webrtc", stream: "cam" });
+    l.touched(); // it plays: leave it
+    expect(l.getSnapshot().mode).toBe("webrtc");
+    l.failed("stalled", true);
+    expect(l.getSnapshot().mode).toBe("jsmpeg");
+    l.touched();
+    expect(l.getSnapshot()).toEqual({ mode: "mse", stream: "cam" });
+  });
+
+  it("asks again when the app comes back", () => {
+    const l = ladder(["cam", "cam_sub"], true, false);
+    l.failed("not-allowed", true);
+    expect(l.getSnapshot().mode).toBe("jsmpeg");
+    l.resume(1000);
+    expect(l.getSnapshot()).toEqual({ mode: "mse", stream: "cam" });
+  });
+});

@@ -3,7 +3,7 @@
 
 export type LivePlayerMode = "mse" | "webrtc" | "jsmpeg";
 
-export type LivePlayerError = "stalled" | "startup" | "mse-decode" | "mse-codec";
+export type LivePlayerError = "stalled" | "startup" | "mse-decode" | "mse-codec" | "not-allowed";
 
 export type LiveHealthSample = {
   bytes: number;

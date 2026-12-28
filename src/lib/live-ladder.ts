@@ -29,6 +29,8 @@ export class LiveLadder {
   private readonly listeners = new Set<() => void>();
   private cannotDecode = false;
   private noWebRtc = false;
+  /** The browser doesn't play a video by itself, and it can't be drawn either */
+  private notAllowed = false;
   /** Everything failed: jsmpeg until the next reset */
   private stuck = false;
   private choice: LiveChoice;
@@ -62,6 +64,10 @@ export class LiveLadder {
   failed(error: LivePlayerError, cameraOnline: boolean): void {
     if (this.choice.mode === "webrtc") {
       this.noWebRtc = true;
+    } else if (error === "not-allowed") {
+      // Nothing is wrong with the stream or the connection. WebRTC may be
+      // allowed, since the browser counts that as a call.
+      this.notAllowed = true;
     } else if (error === "mse-decode" && this.webRtcSupported && !this.noWebRtc) {
       this.cannotDecode = true;
     } else if (!this.governor.playerError(error, cameraOnline)) {
@@ -79,6 +85,14 @@ export class LiveLadder {
     if (!this.stuck && !this.cannotDecode) this.governor.tick();
   }
 
+  /** The user touched the screen, after which the browser allows more. */
+  touched = (): void => {
+    if (!this.notAllowed || this.choice.mode !== "jsmpeg") return;
+    this.notAllowed = false;
+    this.noWebRtc = false;
+    this.update();
+  };
+
   /** The app went to the background, or the camera off the screen. */
   pause(): void {
     this.governor.resetHistory();
@@ -88,6 +102,7 @@ export class LiveLadder {
   resume(awayMs: number): void {
     this.stuck = false;
     this.noWebRtc = false;
+    this.notAllowed = false;
     if (awayMs > NEW_CONNECTION_MS) this.governor.reset();
     else this.governor.resetHistory();
     this.update();
@@ -106,7 +121,7 @@ export class LiveLadder {
     const { streams } = this;
     const stream = streams[Math.min(rung, streams.length - 1)];
     if (this.stuck) return { mode: "jsmpeg", stream };
-    if (this.cannotDecode || !this.mseSupported) {
+    if (this.cannotDecode || this.notAllowed || !this.mseSupported) {
       const usable = this.webRtcSupported && !this.noWebRtc;
       return { mode: usable ? "webrtc" : "jsmpeg", stream: streams[0] };
     }

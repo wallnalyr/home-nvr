@@ -57,6 +57,17 @@ describe("LiveTimings", () => {
     expect(last()).toMatchObject({ how: ["", "low quality"], live: [900], full: [900] });
   });
 
+  it("tells video the app had to draw from video the browser played", () => {
+    const { t, last } = recorder();
+    t.ask("a", 0);
+    t.live("a", 300, "mse", true, true);
+    expect(last()).toMatchObject({ how: ["video player (drawn)"], full: [300] });
+    t.live("a", 9000, "mse", true);
+    expect(last()?.how).toEqual(["video player (drawn), then video player"]);
+    t.live("a", 12000, "webrtc", true);
+    expect(last()?.how).toEqual(["WebRTC"]);
+  });
+
   it("notes that it was left before every camera was live", () => {
     const { t, last } = recorder();
     t.ask("a", 0);

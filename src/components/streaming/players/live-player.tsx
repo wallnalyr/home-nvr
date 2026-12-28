@@ -119,6 +119,15 @@ export function LivePlayer({
     };
   }, [ladder, camera, offline]);
 
+  useEffect(() => {
+    if (mode !== "jsmpeg") return;
+    const events = ["touchend", "click", "keydown"] as const;
+    for (const event of events) document.addEventListener(event, ladder.touched, true);
+    return () => {
+      for (const event of events) document.removeEventListener(event, ladder.touched, true);
+    };
+  }, [ladder, mode]);
+
   // The camera is back: the higher quality gets another chance
   const wasOffline = useRef(offline);
   useEffect(() => {
@@ -126,11 +135,14 @@ export function LivePlayer({
     wasOffline.current = offline;
   }, [offline, ladder]);
 
-  const onPlaying = useCallback(() => {
-    setShown({ player, ready: true, starved: false });
-    cameraLive();
-    liveTimings.live(camera, performance.now(), mode, stream === camera);
-  }, [player, mode, stream, camera]);
+  const onPlaying = useCallback(
+    (drawn = false) => {
+      setShown({ player, ready: true, starved: false });
+      cameraLive();
+      liveTimings.live(camera, performance.now(), mode, stream === camera, drawn);
+    },
+    [player, mode, stream, camera],
+  );
   const onWaiting = useCallback(
     () => setShown({ player, ready: false, starved: false }),
     [player],
