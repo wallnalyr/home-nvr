@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { fromFrigate, shortenPlaylist, shortPiece, UpstreamError } from "@/lib/vod-pieces";
+import { countRecordings, fromFrigate, shortenPlaylist, shortPiece, UpstreamError } from "@/lib/vod-pieces";
 
 type RouteContext = { params: Promise<{ path: string[] }> };
 
@@ -73,7 +73,14 @@ export async function GET(request: NextRequest, context: RouteContext) {
   } catch (error) {
     if (request.signal.aborted) return new NextResponse(null, { status: 499 });
     if (error instanceof UpstreamError) {
-      return new NextResponse(null, { status: error.status });
+      if (error.status === 404) return new NextResponse(null, { status: 404 });
+      const recordings = error.status >= 500 && error.status !== 504 ? await countRecordings(vodPath) : null;
+      // The only trace of why something didn't play
+      console.error(
+        `[Recordings] ${error.message}: ${vodPath}` +
+          (recordings === null ? "" : ` (it has ${recordings} recording files for that time)`),
+      );
+      return new NextResponse(null, { status: recordings === 0 ? 404 : error.status });
     }
     console.error("[Recordings] Failed to load", vodPath, error);
     // 415: this piece can't be cut, the player then takes it as it is

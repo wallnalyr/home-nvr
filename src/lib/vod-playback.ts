@@ -31,8 +31,10 @@ export interface VodState {
 }
 
 export interface VodOptions {
-  /** Address of the folder with Frigate's playlists */
-  source: string;
+  /** Address of the folder with Frigate's playlists. It may move as the recording grows. */
+  source: () => string;
+  /** Another stretch with the same video in it, for when the server can't send this one */
+  fallback?: { source: () => string; startAt: number };
   /** Start with sound if the browser allows it */
   sound?: boolean;
   /** Whether Frigate may still be saving the end of this recording */
@@ -94,6 +96,7 @@ export class VodPlayback {
   private state = LOADING;
   private hls: Hls | null = null;
   private method: Method = "short";
+  private onFallback = false;
   /** Goes up with every (re)start; answers to an older one are ignored */
   private run = 0;
   private destroyed = false;
@@ -218,6 +221,27 @@ export class VodPlayback {
     }
   }
 
+  private get source(): string {
+    const { source, fallback } = this.options;
+    return this.onFallback && fallback ? fallback.source() : source();
+  }
+
+  /** Goes over to the other stretch, if there is one that hasn't been tried. */
+  private useFallback(): boolean {
+    const { fallback } = this.options;
+    if (!fallback || this.onFallback) return false;
+    this.rememberPosition();
+    this.onFallback = true;
+    this.position += fallback.startAt;
+    this.at = this.position;
+    this.method = "short";
+    this.retries = 0;
+    this.failedAt = -1;
+    this.repaired = false;
+    void this.start();
+    return true;
+  }
+
   private fail(problem: VodProblem) {
     this.rememberPosition();
     this.run++;
@@ -274,7 +298,7 @@ export class VodPlayback {
       },
     });
     this.hls = hls;
-    const { Events, ErrorTypes } = Library;
+    const { Events, ErrorTypes, ErrorDetails } = Library;
 
     hls.on(Events.MANIFEST_PARSED, () => {
       if (run === this.run) this.onReady();
@@ -290,17 +314,20 @@ export class VodPlayback {
     });
     hls.on(Events.ERROR, (_, data) => {
       if (run !== this.run || !data.fatal) return;
-      if (data.type === ErrorTypes.NETWORK_ERROR) this.onNetworkError(data.response?.code ?? 0);
+      if (data.details === ErrorDetails.LEVEL_EMPTY_ERROR) this.onEmpty();
+      else if (data.type === ErrorTypes.NETWORK_ERROR) this.onNetworkError(data.response?.code ?? 0);
       else this.onMediaError();
     });
-    hls.loadSource(`${this.options.source}/index.m3u8${this.method === "short" ? "?short" : ""}`);
+    hls.loadSource(`${this.source}/index.m3u8${this.method === "short" ? "?short" : ""}`);
     hls.attachMedia(this.video);
   }
 
   /** Browsers with their own HLS player only (Safari). */
   private startNative() {
-    if (!this.video.canPlayType("application/vnd.apple.mpegurl")) return this.fail("unplayable");
-    this.video.src = `${this.options.source}/master.m3u8`;
+    if (!this.video.canPlayType("application/vnd.apple.mpegurl")) {
+      return void (this.useFallback() || this.fail("unplayable"));
+    }
+    this.video.src = `${this.source}/master.m3u8`;
     if (this.position > 0) {
       const { position } = this;
       this.video.addEventListener("loadedmetadata", () => (this.video.currentTime = position), { once: true });
@@ -339,6 +366,11 @@ export class VodPlayback {
     if (status === 415) return this.nextMethod();
     if (status === 401) return void this.renewLogin();
     this.onConnectionError(status);
+  }
+
+  /** Cut to a very short stretch, a recording can have nothing left in it. */
+  private onEmpty() {
+    if (!this.useFallback()) this.onMissing();
   }
 
   private onMissing() {
@@ -380,6 +412,8 @@ export class VodPlayback {
       return;
     }
     this.noteFailure();
+    // It refuses, and not only for a moment (504: it is slow, which another stretch won't change)
+    if (status >= 500 && status !== 504 && this.retries > 0 && this.useFallback()) return;
     // Each of these took a long wait already
     if (status === STALLED || status === 504) this.retries++;
     if (this.retries >= RETRY_DELAYS_MS.length) return this.fail(status >= 500 ? "server" : "connection");
@@ -468,7 +502,7 @@ export class VodPlayback {
 
   private nextMethod() {
     const next = METHODS[METHODS.indexOf(this.method) + 1];
-    if (!next) return this.fail("unplayable");
+    if (!next) return void (this.useFallback() || this.fail("unplayable"));
     this.rememberPosition();
     this.method = next;
     void this.start();
@@ -495,7 +529,7 @@ export class VodPlayback {
     const run = this.run;
     const end = video.duration;
     try {
-      const res = await fetch(`${this.options.source}/index.m3u8`);
+      const res = await fetch(`${this.source}/index.m3u8`);
       if (!res.ok) return;
       const lengths = [...(await res.text()).matchAll(/#EXTINF:([\d.]+)/g)].map((m) => Number(m[1]));
       if (run !== this.run || !video.ended || lengths.reduce((a, b) => a + b, 0) < end + 1) return;
