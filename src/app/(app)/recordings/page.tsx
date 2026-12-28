@@ -25,7 +25,7 @@ export default function RecordingsPage() {
   const selectedCamera =
     pickedCamera || (cameras.length > 0 ? cameras[0].slug : "");
 
-  const { summary, isLoading: summaryLoading } =
+  const { summary, isLoading: summaryLoading, failed } =
     useRecordingSummary(selectedCamera || null);
 
   // The next tap is likely on an hour
@@ -162,6 +162,8 @@ export default function RecordingsPage() {
                     </>
                   )}
                 </>
+              ) : failed ? (
+                <span>Not known yet which hours are recorded</span>
               ) : (
                 <span>No recordings for this date</span>
               )}
@@ -209,11 +211,25 @@ export default function RecordingsPage() {
                 Tap an hour to play its recording
               </p>
             </div>
+          ) : failed ? (
+            <div role="alert" className="flex flex-col items-center justify-center py-10 text-center gap-2">
+              <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+              <p className="text-muted-foreground text-sm">
+                Couldn&apos;t get the list of recordings
+              </p>
+              <p className="text-muted-foreground/70 text-xs max-w-[280px]">
+                Frigate isn&apos;t answering. After an update it can need a few
+                minutes. This page keeps trying, and you can tap an hour to play
+                it anyway.
+              </p>
+            </div>
           ) : (
             <div className="flex flex-col items-center justify-center py-10 text-center gap-2">
               <VideoOff className="h-8 w-8 text-muted-foreground/50" />
               <p className="text-muted-foreground text-sm">
-                No recordings found
+                {summary.length > 0
+                  ? "No recordings on this day"
+                  : "Frigate has no recordings of this camera, on any day"}
               </p>
               <p className="text-muted-foreground/70 text-xs max-w-[280px]">
                 Check that recording is enabled for this camera and that Frigate
