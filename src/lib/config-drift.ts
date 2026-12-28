@@ -181,7 +181,7 @@ async function runDriftCycle(): Promise<void> {
     const { regenerateFrigateConfig } = await import(
       "@/lib/frigate-config-gen"
     );
-    await regenerateFrigateConfig();
+    await regenerateFrigateConfig({ force: true });
     state().lastHealedSignature = signature;
   } catch (err) {
     console.error(

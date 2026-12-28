@@ -1,32 +1,27 @@
 /**
- * What to do about a camera that sends no video. Setting its stream up again
- * in go2rtc touches nothing else. Pushing the config restarts all of Frigate:
- * every other camera drops out of live view, and has a gap in its recordings,
- * for as long as that takes. A camera that is simply unplugged can't be helped
- * by either, so the attempts get further apart.
+ * When to restart Frigate because no camera works at all.
+ *
+ * One camera that sends nothing is left to go2rtc, which goes on dialing it,
+ * and to Frigate, which restarts its own readers. Setting the stream up again
+ * from here did more harm than good: Frigate went on reading the old one, and
+ * a camera that came back got both connections. And a restart interrupts live
+ * view and recordings of every other camera.
+ *
+ * With no camera left there is nothing to interrupt, and Frigate or go2rtc may
+ * be what is stuck. It may as well be the network, so the attempts get further
+ * apart.
  */
 
 const FIRST_WAIT_MS = 60 * 1000;
 const LONGEST_WAIT_MS = 15 * 60 * 1000;
-// While other cameras work, a restart is a last resort: on the third attempt,
-// and no more often than this for all cameras together
-const RESTART_GAP_MS = 6 * 60 * 60 * 1000;
 
-export function nextRecovery(state: {
+export function restartDue(state: {
   now: number;
-  /** Attempts since the camera went offline, and when the last one was */
+  /** When the last camera went offline, or the last restart was if later */
+  since: number;
+  /** Restarts since then */
   attempts: number;
-  lastAttemptAt: number;
-  othersOnline: boolean;
-  /** When a restart last interrupted cameras that worked */
-  lastRestartAt: number;
-}): "wait" | "stream" | "restart" {
-  const { now, attempts } = state;
-  if (attempts > 0) {
-    const wait = Math.min(FIRST_WAIT_MS * 2 ** (attempts - 1), LONGEST_WAIT_MS);
-    if (now - state.lastAttemptAt < wait) return "wait";
-  }
-  if (attempts === 0) return "stream";
-  if (!state.othersOnline) return "restart";
-  return attempts === 2 && now - state.lastRestartAt >= RESTART_GAP_MS ? "restart" : "stream";
+}): boolean {
+  const wait = Math.min(FIRST_WAIT_MS * 2 ** state.attempts, LONGEST_WAIT_MS);
+  return state.now - state.since >= wait;
 }

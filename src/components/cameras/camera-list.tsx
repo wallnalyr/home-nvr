@@ -104,7 +104,7 @@ export function CameraList({
                     )}
                     {camera.enabled &&
                       camera.hasSubStream &&
-                      health[camera.slug]?.light === "down" && (
+                      health[camera.slug]?.subStream === "down" && (
                         <span className="text-[10px] text-amber-500">Sub stream not working</span>
                       )}
                   </div>

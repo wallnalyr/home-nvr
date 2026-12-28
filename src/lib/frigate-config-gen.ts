@@ -1,5 +1,6 @@
 import yaml from "js-yaml";
 import os from "os";
+import { isDeepStrictEqual } from "util";
 import { prisma } from "@/lib/db";
 import {
   detectGPU,
@@ -313,16 +314,34 @@ export async function generateFrigateConfig(): Promise<string> {
   });
 }
 
-/** The go2rtc streams of one camera, by name, with their sources. */
-export async function go2rtcSources(slug: string): Promise<Record<string, string[]>> {
-  const config = yaml.load(await generateFrigateConfig()) as FrigateConfig;
-  return Object.fromEntries(
-    Object.entries(config.go2rtc.streams).filter(([name]) => name === slug || name === `${slug}_sub`),
-  );
+// Set while a config is on its way to Frigate, and left behind when that fails:
+// the file may then be newer than what Frigate runs
+const PENDING_KEY = "frigate_config_pending";
+
+/** Whether Frigate already runs exactly this config. */
+async function isRunning(configYaml: string): Promise<boolean> {
+  try {
+    if (await prisma.systemConfig.findUnique({ where: { key: PENDING_KEY } })) return false;
+    const { getFrigateRawConfig } = await import("@/lib/frigate-client");
+    return isDeepStrictEqual(yaml.load(await getFrigateRawConfig()), yaml.load(configYaml));
+  } catch {
+    return false;
+  }
 }
 
-async function runRegenerate(): Promise<void> {
+async function runRegenerate(force: boolean): Promise<void> {
   const configYaml = await generateFrigateConfig();
+  // A push restarts Frigate: every camera drops out of live view, and of the
+  // recordings, until it is back. So not for a config it already has.
+  if (!force && (await isRunning(configYaml))) {
+    console.log("[Config] Frigate already has this config, no restart needed");
+    return;
+  }
+  await prisma.systemConfig.upsert({
+    where: { key: PENDING_KEY },
+    create: { key: PENDING_KEY, value: "1" },
+    update: {},
+  });
   const configPath =
     process.env.FRIGATE_CONFIG_PATH || "/config/frigate/config.yml";
 
@@ -350,6 +369,7 @@ async function runRegenerate(): Promise<void> {
     // restarts from this push instead of reporting spurious drift
     (globalThis as unknown as { __frigateLastPushAt?: number }).__frigateLastPushAt =
       Date.now();
+    await prisma.systemConfig.deleteMany({ where: { key: PENDING_KEY } });
     console.log("[Config] Config saved and restart triggered");
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -378,11 +398,11 @@ async function runRegenerate(): Promise<void> {
 // restarts.
 const globalForConfig = globalThis as unknown as {
   __frigateConfigInFlight?: Promise<void> | null;
-  __frigateConfigQueued?: Promise<void> | null;
+  __frigateConfigQueued?: { promise: Promise<void>; force: boolean } | null;
 };
 
-function runOnce(): Promise<void> {
-  const p = runRegenerate().finally(() => {
+function runOnce(force: boolean): Promise<void> {
+  const p = runRegenerate(force).finally(() => {
     if (globalForConfig.__frigateConfigInFlight === p) {
       globalForConfig.__frigateConfigInFlight = null;
     }
@@ -391,17 +411,26 @@ function runOnce(): Promise<void> {
   return p;
 }
 
-export function regenerateFrigateConfig(): Promise<void> {
+/**
+ * Bring Frigate's config up to date, which restarts Frigate if it changed.
+ * With `force` it restarts in any case.
+ */
+export function regenerateFrigateConfig({ force = false } = {}): Promise<void> {
   if (!globalForConfig.__frigateConfigInFlight) {
-    return runOnce();
+    return runOnce(force);
   }
-  if (!globalForConfig.__frigateConfigQueued) {
+  if (globalForConfig.__frigateConfigQueued) {
+    globalForConfig.__frigateConfigQueued.force ||= force;
+  } else {
     const after = () => {
+      const queuedForce = globalForConfig.__frigateConfigQueued?.force ?? force;
       globalForConfig.__frigateConfigQueued = null;
-      return runOnce();
+      return runOnce(queuedForce);
     };
-    globalForConfig.__frigateConfigQueued =
-      globalForConfig.__frigateConfigInFlight.then(after, after);
+    globalForConfig.__frigateConfigQueued = {
+      promise: globalForConfig.__frigateConfigInFlight.then(after, after),
+      force,
+    };
   }
-  return globalForConfig.__frigateConfigQueued;
+  return globalForConfig.__frigateConfigQueued.promise;
 }

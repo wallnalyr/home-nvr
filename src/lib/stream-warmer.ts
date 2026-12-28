@@ -1,11 +1,14 @@
 /**
- * Stream Warmer — keeps go2rtc RTSP streams warm, caches snapshots,
- * and monitors camera health (online/offline).
+ * Camera watch — knows which cameras are online, and has a recent picture of
+ * each.
  *
- * Runs server-side only. Periodically fetches a JPEG snapshot from go2rtc
- * for each enabled camera. This has two effects:
- * 1. Keeps the RTSP source active in go2rtc (no cold-start latency for viewers)
- * 2. Provides a cached snapshot for near-instant client display
+ * Runs server-side only. It only asks Frigate, and never opens a camera's
+ * stream itself: Frigate records and analyses every camera, and that keeps the
+ * streams in go2rtc running, ready for live view. Another permanent viewer
+ * would add nothing but trouble. go2rtc dials a camera that dropped out less
+ * and less often, up to once a minute, for as long as somebody is watching its
+ * stream. Frigate's own readers give up and start again after 10 seconds,
+ * which makes go2rtc dial at once.
  *
  * Camera health is determined by two signals:
  * 1. go2rtc stream producer status (is the RTSP source connected?)
@@ -14,9 +17,9 @@
  * the RTSP server accepts connections but sends no valid video data.
  */
 
-import { getLiveRelay, lightStream, syncLiveRelays } from "@/lib/live-relay";
-import { nextRecovery } from "@/lib/stream-recovery";
+import { restartDue } from "@/lib/stream-recovery";
 
+const FRIGATE_URL = process.env.FRIGATE_URL || "http://frigate:5000";
 const GO2RTC_URL = process.env.FRIGATE_INTERNAL_URL || "http://frigate:1984";
 const SNAPSHOT_INTERVAL_MS = 10000;
 const CAMERA_REFRESH_INTERVAL_MS = 30000;
@@ -43,13 +46,8 @@ export interface CameraHealth {
   failCount: number; // consecutive checks with no producer
   staleCount: number; // consecutive checks with producer but 0 FPS
   recoveryCount: number; // consecutive checks with producer while offline
-  restartAttempts: number; // escalation counter (reset on recovery)
-}
-
-/** What /api/system/camera-health adds about a camera's live video. */
-export interface CameraStreams {
-  codec: string | null; // of the main stream
-  light: "ready" | "down" | "none"; // the sub stream
+  codec?: string | null; // of the main stream
+  subStream?: "ready" | "down" | "none";
 }
 
 // Use globalThis to survive hot reloads in development
@@ -57,11 +55,11 @@ const globalForWarmer = globalThis as unknown as {
   __snapshotCache?: Map<string, CachedSnapshot>;
   __cameraHealth?: Map<string, CameraHealth>;
   __offlineNotifiedAt?: Map<string, number>;
-  __lastRestartAttempt?: Map<string, number>;
-  __lastInterruptingRestart?: number;
+  __allOffline?: { since: number; attempts: number } | null;
   __warmerInterval?: ReturnType<typeof setInterval>;
   __cameraRefreshInterval?: ReturnType<typeof setInterval>;
   __warmerSlugs?: string[];
+  __warmerSubs?: Set<string>;
 };
 
 const snapshotCache =
@@ -77,19 +75,17 @@ const offlineNotifiedAt =
   globalForWarmer.__offlineNotifiedAt ?? new Map<string, number>();
 globalForWarmer.__offlineNotifiedAt = offlineNotifiedAt;
 
-// Track when we last tried to restart a stream
-const lastRestartAttempt =
-  globalForWarmer.__lastRestartAttempt ?? new Map<string, number>();
-globalForWarmer.__lastRestartAttempt = lastRestartAttempt;
-
 let activeSlugs: string[] = globalForWarmer.__warmerSlugs ?? [];
+let withSubStream: Set<string> = globalForWarmer.__warmerSubs ?? new Set();
 
-// --- Snapshot cache (keeps streams warm, no health logic) ---
+// --- Snapshot cache (for when Frigate has nothing to show) ---
 
 async function fetchSnapshot(slug: string): Promise<void> {
+  // Frigate would answer with its "no frames" picture
+  if (cameraHealth.get(slug)?.online === false) return;
   try {
     const res = await fetch(
-      `${GO2RTC_URL}/api/frame.jpeg?src=${encodeURIComponent(slug)}`,
+      `${FRIGATE_URL}/api/${encodeURIComponent(slug)}/latest.jpg?height=720`,
       { signal: AbortSignal.timeout(5000) },
     );
     if (!res.ok) return;
@@ -101,14 +97,14 @@ async function fetchSnapshot(slug: string): Promise<void> {
       timestamp: Date.now(),
     });
   } catch {
-    // go2rtc unavailable or timeout — keep existing cached frame
+    // Frigate unavailable or timeout — keep existing cached frame
   }
 }
 
 // --- Health detection via go2rtc stream producers ---
 
 async function checkStreamHealth(): Promise<void> {
-  let streams: Record<string, { producers?: unknown[] }>;
+  let streams: Record<string, { producers?: { medias?: string[] }[] }>;
   try {
     const res = await fetch(`${GO2RTC_URL}/api/streams`, {
       signal: AbortSignal.timeout(5000),
@@ -143,7 +139,6 @@ async function checkStreamHealth(): Promise<void> {
       failCount: 0,
       staleCount: 0,
       recoveryCount: 0,
-      restartAttempts: 0,
     };
 
     // A stream has active producers when the RTSP source is connected.
@@ -152,6 +147,15 @@ async function checkStreamHealth(): Promise<void> {
       cameraHealth.set(slug, health);
       continue;
     }
+
+    // What go2rtc knows about the stream, once it has been connected
+    const medias = (name: string) =>
+      (streams[name]?.producers ?? []).flatMap((producer) => producer.medias ?? []);
+    const video = medias(slug).find((media) => media.startsWith("video"));
+    if (video) health.codec = /H265/.test(video) ? "H.265" : /H264/.test(video) ? "H.264" : null;
+    health.subStream = !withSubStream.has(slug)
+      ? "none"
+      : medias(`${slug}_sub`).length > 0 ? "ready" : "down";
 
     const hasProducers =
       Array.isArray(stream.producers) && stream.producers.length > 0;
@@ -179,61 +183,19 @@ async function checkStreamHealth(): Promise<void> {
     }
   }
 
-  // Try to get cameras that are offline back
-  for (const slug of activeSlugs) {
-    const health = cameraHealth.get(slug);
-    if (!health || health.online) continue;
-    const othersOnline = activeSlugs.some((s) => s !== slug && cameraHealth.get(s)?.online);
-    const next = nextRecovery({
-      now,
-      attempts: health.restartAttempts,
-      lastAttemptAt: lastRestartAttempt.get(slug) ?? 0,
-      othersOnline,
-      lastRestartAt: globalForWarmer.__lastInterruptingRestart ?? 0,
-    });
-    if (next === "wait") continue;
-    lastRestartAttempt.set(slug, now);
-    health.restartAttempts++;
-    if (next === "restart" && othersOnline) globalForWarmer.__lastInterruptingRestart = now;
-    void resetStream(slug, next === "restart");
+  const noneWorks =
+    activeSlugs.length > 0 && activeSlugs.every((slug) => cameraHealth.get(slug)?.online === false);
+  if (!noneWorks) {
+    globalForWarmer.__allOffline = null;
+    return;
   }
-}
-
-/**
- * Set a camera's streams up again in go2rtc. This tears down the connection to
- * the camera, for one that accepts connections but sends no valid video.
- * `restart` pushes the config as well, which restarts Frigate and go2rtc: see
- * stream-recovery.ts for what that costs.
- */
-async function resetStream(slug: string, restart: boolean): Promise<void> {
-  try {
-    const { go2rtcSources, regenerateFrigateConfig } = await import("@/lib/frigate-config-gen");
-    const streams = await go2rtcSources(slug);
-
-    // The relay would otherwise hold on to the old stream and its camera
-    // connection
-    getLiveRelay(slug)?.reset();
-    getLiveRelay(lightStream(slug))?.reset();
-
-    for (const [name, sources] of Object.entries(streams)) {
-      const query = new URLSearchParams([["name", name], ...sources.map((src) => ["src", src])]);
-      for (const [method, params] of [
-        ["DELETE", `src=${encodeURIComponent(name)}`],
-        ["PUT", query],
-      ] as const) {
-        await fetch(`${GO2RTC_URL}/api/streams?${params}`, {
-          method,
-          signal: AbortSignal.timeout(5000),
-        }).catch(() => {});
-      }
-    }
-    console.log(
-      `[StreamWarmer] Set up go2rtc stream(s) for "${slug}" again${restart ? ", restarting Frigate" : ""}`,
-    );
-    if (restart) await regenerateFrigateConfig();
-  } catch (err) {
-    console.error(`[StreamWarmer] Stream reset failed for "${slug}":`, err);
-  }
+  const state = (globalForWarmer.__allOffline ??= { since: now, attempts: 0 });
+  if (!restartDue({ now, ...state })) return;
+  globalForWarmer.__allOffline = { since: now, attempts: state.attempts + 1 };
+  console.log("[StreamWarmer] No camera works, restarting Frigate");
+  import("@/lib/frigate-config-gen")
+    .then(({ regenerateFrigateConfig }) => regenerateFrigateConfig({ force: true }))
+    .catch((err) => console.error("[StreamWarmer] Restart failed:", err));
 }
 
 function recordSuccess(slug: string, health: CameraHealth, now: number): void {
@@ -246,11 +208,9 @@ function recordSuccess(slug: string, health: CameraHealth, now: number): void {
       health.online = true;
       health.offlineSince = null;
       health.recoveryCount = 0;
-      health.restartAttempts = 0;
       // Only send "back online" notification if we previously sent an offline one
       const wasNotified = offlineNotifiedAt.has(slug);
       offlineNotifiedAt.delete(slug);
-      lastRestartAttempt.delete(slug);
       console.log(`[StreamWarmer] Camera "${slug}" is back online`);
       if (wasNotified) {
         sendOnlineNotification(slug).catch((err) => {
@@ -450,10 +410,8 @@ async function refreshCameraList(): Promise<void> {
     });
     activeSlugs = cameras.map((c) => c.slug);
     globalForWarmer.__warmerSlugs = activeSlugs;
-    // Keep live video ready for every enabled camera (see live-relay.ts)
-    syncLiveRelays(
-      cameras.flatMap((c) => (c.rtspSubUrl ? [c.slug, lightStream(c.slug)] : [c.slug])),
-    );
+    withSubStream = new Set(cameras.filter((c) => c.rtspSubUrl).map((c) => c.slug));
+    globalForWarmer.__warmerSubs = withSubStream;
 
     // Remove cached snapshots and health for cameras that no longer exist
     for (const key of snapshotCache.keys()) {
@@ -465,7 +423,6 @@ async function refreshCameraList(): Promise<void> {
       if (!activeSlugs.includes(key)) {
         cameraHealth.delete(key);
         offlineNotifiedAt.delete(key);
-        lastRestartAttempt.delete(key);
       }
     }
   } catch {
@@ -477,9 +434,7 @@ async function refreshCameraList(): Promise<void> {
 
 async function warmAll(): Promise<void> {
   await Promise.all([
-    // Snapshot cache (keeps streams warm)
     Promise.allSettled(activeSlugs.map(fetchSnapshot)),
-    // Health check (producer status)
     checkStreamHealth(),
   ]);
 }
