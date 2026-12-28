@@ -10,9 +10,10 @@ import { toast } from "sonner";
 
 export function FrigateSettings() {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { data: stats, isLoading } = useSWR<any>("/api/frigate/stats", authFetcher, {
+  const { data: stats, error, isLoading } = useSWR<any>("/api/frigate/stats", authFetcher, {
     refreshInterval: 30000,
   });
+  const offline = !!error || !!stats?.error;
   const [regenerating, setRegenerating] = useState(false);
   const [confirmRegenerate, setConfirmRegenerate] = useState(false);
   const [configPreview, setConfigPreview] = useState<string | null>(null);
@@ -57,12 +58,12 @@ export function FrigateSettings() {
           variant={
             isLoading
               ? "secondary"
-              : stats?.error
+              : offline
                 ? "destructive"
                 : "default"
           }
         >
-          {isLoading ? "Checking..." : stats?.error ? "Offline" : "Online"}
+          {isLoading ? "Checking..." : offline ? "Offline" : "Online"}
         </Badge>
       </div>
 

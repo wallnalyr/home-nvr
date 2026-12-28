@@ -13,7 +13,7 @@ describe("where the clip of an event is", () => {
   it("ends now while the event is still going on", () => {
     vi.useFakeTimers({ now: 1766900100_400 });
     expect(clipSource({ ...event, end_time: null }, 5)).toBe(
-      "/api/frigate/vod/front_door/start/1766899995.123/end/1766900101",
+      "/api/frigate/vod/front_door/start/1766899995.123/end/1766900101.000",
     );
   });
 });

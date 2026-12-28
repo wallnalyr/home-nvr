@@ -22,9 +22,8 @@ type ClipEvent = Pick<FrigateEvent, "id" | "camera" | "start_time" | "end_time">
 
 /** Where the recordings of an event are. One that is still going on ends now. */
 export function clipSource({ camera, start_time, end_time }: ClipEvent, padding: number): string {
-  const now = Math.ceil(Date.now() / 1000);
   const start = (start_time - padding).toFixed(3);
-  const end = end_time ? (end_time + padding).toFixed(3) : now;
+  const end = (end_time ? end_time + padding : Math.ceil(Date.now() / 1000)).toFixed(3);
   return `/api/frigate/vod/${encodeURIComponent(camera)}/start/${start}/end/${end}`;
 }
 

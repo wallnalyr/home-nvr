@@ -56,6 +56,8 @@ type Method = (typeof METHODS)[number];
 
 const RETRY_DELAYS_MS = [500, 1500, 3000];
 const SAVING_RETRY_MS = 2000;
+/** How often to look for more at the end of something that is still being saved */
+const GROWN_RETRY_MS = 4000;
 const SAVING_LIMIT_MS = 75000;
 const CHECK_MS = 500;
 const STALLED = -1;
@@ -528,16 +530,22 @@ export class VodPlayback {
     if (!this.hls || !this.options.mayGrow?.()) return;
     const run = this.run;
     const end = video.duration;
+    const later = () => {
+      if (run !== this.run) return;
+      if (this.retryTimer) clearTimeout(this.retryTimer);
+      this.retryTimer = setTimeout(() => run === this.run && video.ended && void this.onEnded(), GROWN_RETRY_MS);
+    };
     try {
       const res = await fetch(`${this.source}/index.m3u8`);
-      if (!res.ok) return;
+      if (!res.ok) return later();
       const lengths = [...(await res.text()).matchAll(/#EXTINF:([\d.]+)/g)].map((m) => Number(m[1]));
-      if (run !== this.run || !video.ended || lengths.reduce((a, b) => a + b, 0) < end + 1) return;
+      if (run !== this.run || !video.ended) return;
+      if (lengths.reduce((a, b) => a + b, 0) < end + 1) return later();
       this.position = end;
       this.wantsToPlay = true;
       void this.start();
     } catch {
-      // What there is has been played
+      later();
     }
   }
 
