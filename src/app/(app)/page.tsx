@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db";
+import { buildId } from "@/lib/build-id";
 import { LiveView } from "@/components/streaming/live-view";
 import { connectionProbeScript } from "@/lib/live-timings";
 import type { Camera } from "@/types/camera";
@@ -32,7 +33,7 @@ export default async function LivePage() {
 
   return (
     <>
-      <script dangerouslySetInnerHTML={{ __html: connectionProbeScript }} />
+      <script dangerouslySetInnerHTML={{ __html: connectionProbeScript(buildId()) }} />
       <LiveView initialCameras={safeCameras} />
     </>
   );

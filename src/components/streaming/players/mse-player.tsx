@@ -9,7 +9,7 @@
 // statistics).
 /* eslint-disable react-hooks/exhaustive-deps */
 
-import { RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { isSafari } from "@/lib/browser";
 import type { LiveHealthSample, LivePlayerError } from "@/types/live-player";
 
@@ -93,11 +93,6 @@ export function MsePlayer({
   const mseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mseResponseReceivedRef = useRef<boolean>(false);
 
-  const wsURL = useMemo(() => {
-    const base = window.location.origin.replace(/^http/, "ws");
-    return `${base}/go2rtc/api/ws?src=${encodeURIComponent(stream)}`;
-  }, [stream]);
-
   // socket handlers are bound once per connection, so they reach the
   // current callbacks through a ref
   const callbacks = useRef({ onPlaying, onStarved, onWaiting, onError });
@@ -149,20 +144,22 @@ export function MsePlayer({
   }, []);
 
   const onConnect = useCallback(() => {
-    if (!videoRef.current?.isConnected || !wsURL || wsRef.current) {
+    if (!videoRef.current?.isConnected || wsRef.current) {
       return false;
     }
 
     intentionalDisconnectRef.current = false;
 
     gotVideoRef.current = false;
-    wsRef.current = new WebSocket(wsURL);
+    // Not worked out while rendering, which happens on the server too
+    const base = window.location.origin.replace(/^http/, "ws");
+    wsRef.current = new WebSocket(`${base}/go2rtc/api/ws?src=${encodeURIComponent(stream)}`);
     wsRef.current.binaryType = "arraybuffer";
     wsRef.current.addEventListener("open", onOpen);
     // Capture current onClose identity so removeEventListener can find it later
     onCloseRef.current = onClose;
     wsRef.current.addEventListener("close", onClose);
-  }, [wsURL]);
+  }, [stream]);
 
   const onDisconnect = useCallback(() => {
     if (bufferTimeout) {
@@ -459,16 +456,17 @@ export function MsePlayer({
           sb.mode = "segments";
         }
       } catch (e) {
+        if (wsRef.current) {
+          onDisconnect();
+        }
         // Safari sometimes throws this error
         if (e instanceof DOMException && e.name === "InvalidStateError") {
-          if (wsRef.current) {
-            onDisconnect();
-          }
           handleError("startup", "The browser closed the video player (InvalidStateError).");
-          return;
         } else {
-          throw e; // Re-throw if it's not the error we're handling
+          const name = e instanceof Error ? e.name : "unknown";
+          handleError("mse-decode", `The browser refused this video (${name}).`);
         }
+        return;
       }
 
       sb?.addEventListener("updateend", () => {

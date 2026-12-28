@@ -56,7 +56,8 @@ function Row({ opening: o }: { opening: LiveOpening }) {
 /** Where the time went when live view was last opened on this device. */
 export function LiveTimingsCard() {
   const openings = useSyncExternalStore(subscribe, snapshot, () => EMPTY).filter(
-    (o) => o.live?.length || o.still?.length || o.dropped?.length,
+    // Not the ones that were only passed through
+    (o) => o.live?.length || o.dropped?.length || o.left === undefined || o.left > 2000,
   );
   return (
     <div className="rounded-xl bg-card shadow-sm p-3">

@@ -51,6 +51,15 @@ function useVisible(): boolean {
   );
 }
 
+/** False on the server, and in the first render of the page it made. */
+function useInBrowser(): boolean {
+  return useSyncExternalStore(
+    () => () => {},
+    () => true,
+    () => false,
+  );
+}
+
 /** Live video of one camera, with stills of it until that plays. */
 export function LivePlayer({
   camera,
@@ -61,8 +70,14 @@ export function LivePlayer({
   onLive,
 }: LivePlayerProps) {
   const ladder = useMemo(() => liveLadder(camera, hasSubStream), [camera, hasSubStream]);
-  const { mode, stream } = useSyncExternalStore(ladder.subscribe, ladder.getSnapshot);
+  const { mode, stream } = useSyncExternalStore(
+    ladder.subscribe,
+    ladder.getSnapshot,
+    ladder.getServerSnapshot,
+  );
   const visible = useVisible();
+  // React doesn't mute a video element that came from the server
+  const canPlay = useInBrowser() && !offline;
 
   // A change remounts the player in the same render, and the new one is
   // covered by the stills until it plays
@@ -157,7 +172,7 @@ export function LivePlayer({
 
   return (
     <>
-      {!offline && mode === "mse" && (
+      {canPlay && mode === "mse" && (
         <MsePlayer
           key={player}
           stream={stream}
@@ -171,7 +186,7 @@ export function LivePlayer({
           onHealthSample={onHealthSample}
         />
       )}
-      {!offline && mode === "webrtc" && (
+      {canPlay && mode === "webrtc" && (
         <WebRtcPlayer
           key={player}
           stream={stream}
@@ -183,7 +198,7 @@ export function LivePlayer({
           onHealthSample={onHealthSample}
         />
       )}
-      {!offline && mode === "jsmpeg" && (
+      {canPlay && mode === "jsmpeg" && (
         <JsmpegPlayer
           key={player}
           camera={camera}

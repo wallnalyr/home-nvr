@@ -4,7 +4,7 @@ const CACHE_NAME = "camera-monitor-v4";
 const STATIC_ASSETS = ["/login"];
 // A copy of the live page to open the app with, without waiting for the
 // network. Only stored together with every file it needs (see refreshShell).
-const SHELL_CACHE = "camera-monitor-shell-v1";
+const SHELL_CACHE = "camera-monitor-shell-v2";
 const SHELL_URL = "/";
 const SHELL_START_MS = 8000;
 
@@ -28,15 +28,20 @@ self.addEventListener("install", (event) => {
 // Activate: clean old caches
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys
-          .filter((key) => key !== CACHE_NAME && key !== SHELL_CACHE)
-          .map((key) => caches.delete(key))
-      )
-    )
+    (async () => {
+      const outdated = (await caches.keys()).filter(
+        (key) => key !== CACHE_NAME && key !== SHELL_CACHE
+      );
+      await Promise.all(outdated.map((key) => caches.delete(key)));
+      await self.clients.claim();
+      if (!outdated.some((key) => key.startsWith("camera-monitor-shell-"))) return;
+      // The live page on the screen came from that copy: load the new one.
+      // Not waited for, since the page in turn waits for this to finish.
+      for (const client of await self.clients.matchAll({ type: "window" })) {
+        if (new URL(client.url).pathname === SHELL_URL) client.navigate(SHELL_URL).catch(() => {});
+      }
+    })()
   );
-  self.clients.claim();
 });
 
 /** Fetch one of the app's versioned files, from the cache if it is there. */
@@ -54,11 +59,14 @@ async function versionedFile(request) {
 /**
  * Save the current live page for the next time the app opens. It holds no
  * video and no camera addresses, and everything it then asks for still needs
- * the login. If the server sends the login page instead, the copy goes.
+ * the login. If the server sends the login page instead, the copy goes. So it
+ * does if the page fails: an older version is no use with this server.
  */
 async function refreshShell() {
   const response = await fetch(SHELL_URL, { credentials: "same-origin", cache: "no-store" });
-  if (response.redirected || response.status === 401) return caches.delete(SHELL_CACHE);
+  if (response.redirected || response.status === 401 || response.status === 500) {
+    return caches.delete(SHELL_CACHE);
+  }
   if (!response.ok) return;
   const html = await response.text();
   const files = new Set(

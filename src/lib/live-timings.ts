@@ -101,6 +101,8 @@ export class LiveTimings {
     if (this.cameras.includes(camera)) return;
     this.cameras.push(camera);
     this.current.cameras++;
+    // Even if nothing more happens: that is worth knowing too
+    this.save(this.current);
   }
 
   /** How the connection came up, if this opening had to make one. */
@@ -145,7 +147,7 @@ export class LiveTimings {
   /** Live view was closed or hidden. */
   left(now: number): void {
     const { current } = this;
-    if (!current || current.live.length === 0 || current.live.length === current.cameras) return;
+    if (!current || current.live.length === current.cameras) return;
     current.left ??= Math.round(now - this.startedAt);
     this.save(current);
   }
@@ -200,9 +202,22 @@ function pageArrivedAt(): number | null {
   return nav && document.visibilityState === "visible" ? nav.responseStart : null;
 }
 
+/** Names the server's build in the answer to the probe, see /api/ping */
+export const BUILD_HEADER = "x-app-build";
+
 /**
  * Goes at the top of the live page. That one opens from a copy on the device,
  * so this is what makes the connection to the server, before the app itself
- * has even started.
+ * has even started. And if the server has been updated since, so that the copy
+ * is of another version, it drops the copy and loads the page again: the old
+ * app and the new server may not go together.
  */
-export const connectionProbeScript = `fetch("${CONNECTION_PROBE}",{cache:"no-store"}).catch(function(){});`;
+export function connectionProbeScript(build: string): string {
+  return (
+    `fetch("${CONNECTION_PROBE}",{cache:"no-store"}).then(function(r){` +
+    `var b=r.headers.get("${BUILD_HEADER}");` +
+    `if(!window.__SAVED_PAGE__||!b||b===${JSON.stringify(build).replace(/</g, "\\u003c")})return;` +
+    `return caches.keys().then(function(k){return Promise.all(k.filter(function(n){return n.indexOf("camera-monitor-shell")===0}).map(function(n){return caches.delete(n)}))})` +
+    `.then(function(){location.reload()})}).catch(function(){});`
+  );
+}
