@@ -1,31 +1,39 @@
 "use client";
 
-import { useCallback, useMemo } from "react";
+import { useCallback } from "react";
 import { Loader2 } from "lucide-react";
 import { VodPlayer } from "@/components/video/vod-player";
 import type { FrigateEvent } from "@/types/event";
 
 /** Seconds shown before and after the event */
 const PADDING_S = 5;
-/**
- * If the server can't send that, a longer stretch, started at the same moment.
- * It holds several whole recording files, where the short one may hold only
- * the cut-off ends of one or two.
- */
-const WIDE_PADDING_S = 30;
 // The last recording of an event is there up to this long after its end
 const SAVING_S = 60;
 
-const FALLBACK_START_S = WIDE_PADDING_S - PADDING_S;
-
 type ClipEvent = Pick<FrigateEvent, "id" | "camera" | "start_time" | "end_time">;
 
-/** Where the recordings of an event are. One that is still going on ends now. */
-export function clipSource({ camera, start_time, end_time }: ClipEvent, padding: number): string {
-  const now = Math.ceil(Date.now() / 1000);
-  const start = (start_time - padding).toFixed(3);
-  const end = end_time ? (end_time + padding).toFixed(3) : now;
-  return `/api/frigate/vod/${encodeURIComponent(camera)}/start/${start}/end/${end}`;
+const address = (camera: string, start: number, end: number) =>
+  `/api/frigate/vod/${encodeURIComponent(camera)}/start/${start.toFixed(3)}/end/${end.toFixed(3)}`;
+
+/** An event that is still going on ends now. */
+const until = ({ end_time }: ClipEvent) => (end_time ? end_time + PADDING_S : Math.ceil(Date.now() / 1000));
+
+/** Where the recordings of an event are. */
+export function clipSource(event: ClipEvent): string {
+  return address(event.camera, event.start_time - PADDING_S, until(event));
+}
+
+/**
+ * If the server can't send that: the same, but up to where its recording files
+ * start and end, so that it doesn't have to cut any of them.
+ */
+export async function wholeClipSource(event: ClipEvent): Promise<{ source: string; startAt: number } | null> {
+  const { camera } = event;
+  const query = `from=${event.start_time - PADDING_S}&to=${until(event)}`;
+  const res = await fetch(`/api/frigate/recordings/${encodeURIComponent(camera)}/whole?${query}`);
+  if (!res.ok) return null;
+  const { start, end, startAt } = await res.json();
+  return { source: address(camera, start, end), startAt };
 }
 
 /**
@@ -34,11 +42,8 @@ export function clipSource({ camera, start_time, end_time }: ClipEvent, padding:
  * Needs a `key` per event.
  */
 export function ClipPlayer({ event }: { event: ClipEvent }) {
-  const source = useCallback(() => clipSource(event, PADDING_S), [event]);
-  const fallback = useMemo(
-    () => ({ source: () => clipSource(event, WIDE_PADDING_S), startAt: FALLBACK_START_S }),
-    [event],
-  );
+  const source = useCallback(() => clipSource(event), [event]);
+  const fallback = useCallback(() => wholeClipSource(event), [event]);
   const mayGrow = useCallback(
     () => !event.end_time || event.end_time > Date.now() / 1000 - SAVING_S - PADDING_S,
     [event],

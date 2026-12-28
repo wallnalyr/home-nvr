@@ -57,7 +57,7 @@ let video: HTMLVideoElement;
 let states: VodState[];
 let playback: VodPlayback;
 let refuse: (muted: boolean) => boolean;
-let media: { paused: boolean; time: number; ready: number; buffered: [number, number][]; native: string };
+let media: { paused: boolean; time: number; ready: number; buffered: [number, number][]; native: string; ended: boolean };
 let visible: boolean;
 let reachable: boolean;
 
@@ -83,12 +83,12 @@ beforeEach(() => {
   });
   refuse = () => false;
   restoreSession.mockReset();
-  media = { paused: true, time: 0, ready: 0, buffered: [], native: "" };
+  media = { paused: true, time: 0, ready: 0, buffered: [], native: "", ended: false };
   video = document.createElement("video");
   video.muted = true;
   Object.defineProperties(video, {
     paused: { get: () => media.paused },
-    ended: { get: () => false },
+    ended: { get: () => media.ended },
     duration: { get: () => 60 },
     readyState: { get: () => media.ready },
     currentTime: { get: () => media.time, set: (t) => (media.time = t) },
@@ -127,8 +127,24 @@ describe("playing a clip or recording", () => {
     expect(media.paused).toBe(false);
   });
 
+  it("keeps looking for more at the end of an event that is still going on", async () => {
+    let lengths = [60];
+    vi.stubGlobal("fetch", async () => new Response(lengths.map((s) => `#EXTINF:${s},\nx\n`).join("")));
+    await open({ mayGrow: () => true });
+    player().parsed();
+    media.time = 60;
+    media.ended = true;
+    video.dispatchEvent(new Event("ended"));
+    await pass(9000);
+    expect(FakeHls.all).toHaveLength(1);
+    lengths = [60, 10];
+    await pass(4000);
+    expect(FakeHls.all).toHaveLength(2);
+    expect(player().config.startPosition).toBe(60);
+  });
+
   describe("with a longer stretch in reserve", () => {
-    const fallback = { source: () => "/vod/wide", startAt: 25 };
+    const fallback = async () => ({ source: "/vod/wide", startAt: 25 });
 
     it("goes over to it when the server keeps refusing, at the same moment", async () => {
       await open({ fallback });
@@ -156,6 +172,15 @@ describe("playing a clip or recording", () => {
         player().fails("network", 502);
         await pass(3000);
       }
+      expect(state()).toMatchObject({ phase: "failed", problem: "server" });
+    });
+
+    it("blames the server when there is no other stretch", async () => {
+      await open({ fallback: async () => null });
+      player().fails("network", 502);
+      await pass(500);
+      player().fails("network", 502);
+      await pass(0);
       expect(state()).toMatchObject({ phase: "failed", problem: "server" });
     });
 

@@ -34,7 +34,7 @@ export interface VodOptions {
   /** Address of the folder with Frigate's playlists. It may move as the recording grows. */
   source: () => string;
   /** Another stretch with the same video in it, for when the server can't send this one */
-  fallback?: { source: () => string; startAt: number };
+  fallback?: () => Promise<{ source: string; startAt: number } | null>;
   /** Start with sound if the browser allows it */
   sound?: boolean;
   /** Whether Frigate may still be saving the end of this recording */
@@ -56,6 +56,8 @@ type Method = (typeof METHODS)[number];
 
 const RETRY_DELAYS_MS = [500, 1500, 3000];
 const SAVING_RETRY_MS = 2000;
+/** How often to look for more at the end of something that is still being saved */
+const GROWN_RETRY_MS = 4000;
 const SAVING_LIMIT_MS = 75000;
 const CHECK_MS = 500;
 const STALLED = -1;
@@ -96,7 +98,8 @@ export class VodPlayback {
   private state = LOADING;
   private hls: Hls | null = null;
   private method: Method = "short";
-  private onFallback = false;
+  private askedFallback = false;
+  private fallback: { source: string; startAt: number } | null = null;
   /** Goes up with every (re)start; answers to an older one are ignored */
   private run = 0;
   private destroyed = false;
@@ -183,6 +186,7 @@ export class VodPlayback {
 
   /** The user asked to try again. */
   retry() {
+    this.askedFallback = !!this.fallback;
     this.method = "short";
     this.retries = 0;
     this.failedAt = -1;
@@ -222,23 +226,30 @@ export class VodPlayback {
   }
 
   private get source(): string {
-    const { source, fallback } = this.options;
-    return this.onFallback && fallback ? fallback.source() : source();
+    return this.fallback?.source ?? this.options.source();
   }
 
   /** Goes over to the other stretch, if there is one that hasn't been tried. */
-  private useFallback(): boolean {
+  private useFallback(problem: VodProblem): boolean {
     const { fallback } = this.options;
-    if (!fallback || this.onFallback) return false;
+    if (!fallback || this.askedFallback) return false;
+    this.askedFallback = true;
     this.rememberPosition();
-    this.onFallback = true;
-    this.position += fallback.startAt;
-    this.at = this.position;
-    this.method = "short";
-    this.retries = 0;
-    this.failedAt = -1;
-    this.repaired = false;
-    void this.start();
+    const run = ++this.run;
+    void fallback()
+      .catch(() => null)
+      .then((found) => {
+        if (run !== this.run) return;
+        if (!found) return this.fail(problem);
+        this.fallback = found;
+        this.position += found.startAt;
+        this.at = this.position;
+        this.method = "short";
+        this.retries = 0;
+        this.failedAt = -1;
+        this.repaired = false;
+        void this.start();
+      });
     return true;
   }
 
@@ -325,7 +336,7 @@ export class VodPlayback {
   /** Browsers with their own HLS player only (Safari). */
   private startNative() {
     if (!this.video.canPlayType("application/vnd.apple.mpegurl")) {
-      return void (this.useFallback() || this.fail("unplayable"));
+      return void (this.useFallback("unplayable") || this.fail("unplayable"));
     }
     this.video.src = `${this.source}/master.m3u8`;
     if (this.position > 0) {
@@ -370,7 +381,7 @@ export class VodPlayback {
 
   /** Cut to a very short stretch, a recording can have nothing left in it. */
   private onEmpty() {
-    if (!this.useFallback()) this.onMissing();
+    if (!this.useFallback("missing")) this.onMissing();
   }
 
   private onMissing() {
@@ -413,7 +424,7 @@ export class VodPlayback {
     }
     this.noteFailure();
     // It refuses, and not only for a moment (504: it is slow, which another stretch won't change)
-    if (status >= 500 && status !== 504 && this.retries > 0 && this.useFallback()) return;
+    if (status >= 500 && status !== 504 && this.retries > 0 && this.useFallback("server")) return;
     // Each of these took a long wait already
     if (status === STALLED || status === 504) this.retries++;
     if (this.retries >= RETRY_DELAYS_MS.length) return this.fail(status >= 500 ? "server" : "connection");
@@ -502,7 +513,7 @@ export class VodPlayback {
 
   private nextMethod() {
     const next = METHODS[METHODS.indexOf(this.method) + 1];
-    if (!next) return void (this.useFallback() || this.fail("unplayable"));
+    if (!next) return void (this.useFallback("unplayable") || this.fail("unplayable"));
     this.rememberPosition();
     this.method = next;
     void this.start();
@@ -528,16 +539,21 @@ export class VodPlayback {
     if (!this.hls || !this.options.mayGrow?.()) return;
     const run = this.run;
     const end = video.duration;
+    const later = () => {
+      if (this.retryTimer) clearTimeout(this.retryTimer);
+      this.retryTimer = setTimeout(() => run === this.run && video.ended && void this.onEnded(), GROWN_RETRY_MS);
+    };
     try {
       const res = await fetch(`${this.source}/index.m3u8`);
-      if (!res.ok) return;
+      if (!res.ok) return later();
       const lengths = [...(await res.text()).matchAll(/#EXTINF:([\d.]+)/g)].map((m) => Number(m[1]));
-      if (run !== this.run || !video.ended || lengths.reduce((a, b) => a + b, 0) < end + 1) return;
+      if (run !== this.run || !video.ended) return;
+      if (lengths.reduce((a, b) => a + b, 0) < end + 1) return later();
       this.position = end;
       this.wantsToPlay = true;
       void this.start();
     } catch {
-      // What there is has been played
+      later();
     }
   }
 
