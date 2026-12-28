@@ -50,6 +50,9 @@ const NAMES: Record<LivePlayerMode, string> = {
   jsmpeg: "low quality",
 };
 
+// The browser refused to play it by itself, see mse-player.tsx
+const DRAWN = " (drawn)";
+
 /** Collects one opening after another; separate from the storage for tests. */
 export class LiveTimings {
   private current: LiveOpening | null = null;
@@ -118,8 +121,11 @@ export class LiveTimings {
     if (this.current && this.first("still", camera, now)) this.save(this.current);
   }
 
-  /** A camera shows moving video; `main` if it is that of its main stream. */
-  live(camera: string, now: number, mode: LivePlayerMode, main: boolean): void {
+  /**
+   * A camera shows moving video; `main` if it is that of its main stream,
+   * `drawn` if the app draws it.
+   */
+  live(camera: string, now: number, mode: LivePlayerMode, main: boolean, drawn = false): void {
     const { current } = this;
     const n = this.cameras.indexOf(camera);
     if (!current || n < 0) return;
@@ -127,7 +133,9 @@ export class LiveTimings {
     if (main && mode !== "jsmpeg") this.first("full", camera, now);
     current.how ??= [];
     while (current.how.length <= n) current.how.push("");
-    current.how[n] = NAMES[mode] + (main || mode === "jsmpeg" ? "" : ", sub stream");
+    const before = current.how[n];
+    const player = NAMES[mode] + (main || mode === "jsmpeg" ? "" : ", sub stream");
+    current.how[n] = drawn ? player + DRAWN : before.endsWith(DRAWN) ? `${before}, then ${player}` : player;
     this.save(current);
   }
 

@@ -137,11 +137,12 @@ Live view plays the way [Frigate](https://github.com/blakeblackshear/frigate)'s 
 Good to know:
 
 - **LIVE** shows once a player has a picture. Until then, and whenever a stream is interrupted, the stills are back.
+- **iPhones** can refuse to play a video, even without sound, before anyone has touched the screen: in Low Power Mode, but also without it. The app then draws the same full quality stream itself, without sound, and hands over to the video player at the first touch. Settings > System calls that "drawn".
 - **In the background** the players disconnect, as Frigate's do, and start again when you come back.
 - **Camera settings**: H.264 on both streams, and an I-frame interval of 1 to 2 seconds (frame rate × seconds; on Hikvision under Video/Audio > Video). Shorter means that the video starts sooner.
 - **Sub stream**: set it for every camera (**Cameras** > the camera > RTSP URL (Sub Stream)). It is what a slow connection gets, and detection uses it too. The **Cameras** list marks cameras without one, or whose sub stream doesn't work.
 - **Camera connections**: only Frigate and go2rtc connect to the cameras, and Frigate's recording and detection keep the streams running, so they are ready for live view. When a camera drops out, go2rtc dials it again and Frigate restarts its own readers, which has it back a few seconds after the camera is. The app only steps in when no camera works at all: it then restarts Frigate, after 1, 2, 4... up to every 15 minutes. Otherwise Frigate restarts, which interrupts all cameras for a moment, only when a setting that it needs has changed.
-- **Opening the app**: it opens from a copy of the live page saved on the device, so nothing but the pictures and the video waits for the network. The copy holds camera names and settings, but no video or camera addresses, everything it asks for needs the login, and logging out deletes it. After an update of the server, the app shows the old version once more and the new one from the next opening.
+- **Opening the app**: it opens from a copy of the live page saved on the device, so nothing but the pictures and the video waits for the network. The copy holds camera names and settings, but no video or camera addresses, everything it asks for needs the login, and logging out deletes it. After an update of the server, the app reloads once by itself to get the new version.
 - **Slow anyway?** Settings > System shows how the last few openings went on that device, step by step. "connected" late means the phone took that long to reach the server at all, for example while Tailscale wakes up, which no app can shorten. "played as" says which player showed each camera in the end, and "gave up on" what was tried before that, and why.
 
 ## Environment Variables
