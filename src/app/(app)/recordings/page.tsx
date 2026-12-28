@@ -11,6 +11,7 @@ import {
 } from "@/hooks/use-recording-summary";
 import { startOfDay, getUnixTime, format } from "date-fns";
 import { tzFromDate, tzDate } from "@/lib/timezone";
+import { loadPlayer } from "@/lib/vod-playback";
 import { Loader2, VideoOff } from "lucide-react";
 
 export default function RecordingsPage() {
@@ -26,6 +27,11 @@ export default function RecordingsPage() {
 
   const { summary, isLoading: summaryLoading } =
     useRecordingSummary(selectedCamera || null);
+
+  // The next tap is likely on an hour
+  useEffect(() => {
+    loadPlayer().catch(() => {});
+  }, []);
 
   // Scroll selected camera pill into view
   useEffect(() => {

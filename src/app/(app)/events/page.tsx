@@ -12,6 +12,7 @@ import { useLastSeenEventTime } from "@/hooks/use-unseen-events";
 import { usePullToRefresh } from "@/hooks/use-pull-to-refresh";
 import { startOfDay, subDays, getUnixTime } from "date-fns";
 import { tzFromDate } from "@/lib/timezone";
+import { loadPlayer } from "@/lib/vod-playback";
 import { toast } from "sonner";
 
 function rangeToAfter(range: string): number {
@@ -65,6 +66,11 @@ export default function EventsPage() {
   const pull = usePullToRefresh({
     onRefresh: async () => { await mutate(); },
   });
+
+  // The next tap is likely on a clip
+  useEffect(() => {
+    loadPlayer().catch(() => {});
+  }, []);
 
   // Mark events as seen when the page is viewed and events are loaded
   useEffect(() => {

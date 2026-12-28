@@ -32,31 +32,20 @@ export default function EventDetailPage({
 }) {
   const { id } = use(params);
   const router = useRouter();
-  const { mutate: globalMutate } = useSWRConfig();
-  const { data: event, isLoading, mutate } = useSWR<FrigateEvent>(
-    `/api/frigate/events?event_id=${id}`,
-    authFetcher
-  );
-  const [deleting, setDeleting] = useState(false);
-  const [toggling, setToggling] = useState(false);
-  const [viewMode, setViewMode] = useState<ViewMode>("clip");
-  const [padding, setPadding] = useState(30);
+  const { cache, mutate: globalMutate } = useSWRConfig();
 
-  const eventData = Array.isArray(event) ? event[0] : event;
-
-  // Find prev/next events from the SWR cache (populated by the events list page)
-  const { cache } = useSWRConfig();
-  const { prevId, nextId } = useMemo(() => {
-    // Search cache for an events list that contains this event
+  // The events list page left its list in the SWR cache. It says which events
+  // come before and after this one, and saves waiting for this one's details.
+  const { listed, prevId, nextId } = useMemo(() => {
     const entries = cache.keys ? Array.from(cache.keys()) : [];
     for (const key of entries) {
       if (typeof key === "string" && key.startsWith("/api/frigate/events?") && !key.includes("event_id=")) {
-        const cached = cache.get(key) as { data?: FrigateEvent[] } | undefined;
-        const list = cached?.data;
+        const list = (cache.get(key) as { data?: FrigateEvent[] } | undefined)?.data;
         if (Array.isArray(list)) {
           const idx = list.findIndex((e) => e.id === id);
           if (idx >= 0) {
             return {
+              listed: list[idx],
               prevId: idx > 0 ? list[idx - 1].id : null,
               nextId: idx < list.length - 1 ? list[idx + 1].id : null,
             };
@@ -64,8 +53,20 @@ export default function EventDetailPage({
         }
       }
     }
-    return { prevId: null, nextId: null };
+    return { listed: undefined, prevId: null, nextId: null };
   }, [cache, id]);
+
+  const { data: event, isLoading, mutate } = useSWR<FrigateEvent | FrigateEvent[]>(
+    `/api/frigate/events?event_id=${id}`,
+    authFetcher,
+    { fallbackData: listed }
+  );
+  const [deleting, setDeleting] = useState(false);
+  const [toggling, setToggling] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewMode>("clip");
+  const [padding, setPadding] = useState(30);
+
+  const eventData = Array.isArray(event) ? event[0] : event;
 
   const goToEvent = useCallback((eventId: string) => {
     router.replace(`/events/${eventId}`);
@@ -134,11 +135,12 @@ export default function EventDetailPage({
     }
   }, [id, eventData, mutate, toggling]);
 
-  if (isLoading) {
+  // Opened from a link: the clip can load while the details do
+  if (isLoading && !eventData) {
     return (
       <div className="p-4 space-y-4">
         <Skeleton className="h-8 w-24" />
-        <Skeleton className="aspect-video w-full rounded-xl" />
+        <ClipPlayer key={id} eventId={id} />
         <Skeleton className="h-20 w-full rounded-lg" />
       </div>
     );
@@ -245,7 +247,7 @@ export default function EventDetailPage({
           endTime={timelineRange.end}
         />
       ) : eventData.has_clip ? (
-        <ClipPlayer eventId={id} />
+        <ClipPlayer key={id} eventId={id} event={eventData} />
       ) : eventData.has_snapshot ? (
         <div className="camera-feed-container rounded-xl overflow-hidden">
           {/* eslint-disable-next-line @next/next/no-img-element */}
