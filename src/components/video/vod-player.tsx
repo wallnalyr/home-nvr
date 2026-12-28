@@ -6,8 +6,13 @@ import { ZoomableVideoShell } from "@/components/video/zoomable-video-shell";
 import { type VodProblem, type VodState, VodPlayback } from "@/lib/vod-playback";
 
 interface VodPlayerProps {
-  /** Address of the folder with Frigate's playlists */
-  source: string;
+  /**
+   * Address of the folder with Frigate's playlists. A new one is used from the
+   * next time that something is loaded; another video needs another `key`.
+   */
+  source: string | (() => string);
+  /** Another stretch with the same video in it, for when the server can't send this one */
+  fallback?: { source: () => string; startAt: number };
   /** "clip" or "recording" */
   what: string;
   title?: string;
@@ -41,22 +46,25 @@ function explain(problem: VodProblem | null, what: string): string {
 }
 
 /** Player for event clips and recordings: they differ only in words. */
-export function VodPlayer({ source, what, title, poster, sound = false, mayGrow }: VodPlayerProps) {
+export function VodPlayer({ source, fallback, what, title, poster, sound = false, mayGrow }: VodPlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const playbackRef = useRef<VodPlayback | null>(null);
-  const mayGrowRef = useRef(mayGrow);
+  const latest = useRef({ source, fallback, mayGrow });
   const [state, setState] = useState(INITIAL);
 
   useEffect(() => {
-    mayGrowRef.current = mayGrow;
-  }, [mayGrow]);
+    latest.current = { source, fallback, mayGrow };
+  }, [source, fallback, mayGrow]);
 
+  const address = typeof source === "string" ? source : null;
+  const startAt = fallback?.startAt;
   useEffect(() => {
     if (!videoRef.current) return;
     const playback = new VodPlayback(videoRef.current, {
-      source,
+      source: () => address ?? (latest.current.source as () => string)(),
+      fallback: startAt === undefined ? undefined : { source: () => latest.current.fallback!.source(), startAt },
       sound,
-      mayGrow: () => mayGrowRef.current?.() ?? false,
+      mayGrow: () => latest.current.mayGrow?.() ?? false,
       onState: setState,
     });
     playbackRef.current = playback;
@@ -64,7 +72,7 @@ export function VodPlayer({ source, what, title, poster, sound = false, mayGrow 
       playback.destroy();
       playbackRef.current = null;
     };
-  }, [source, sound]);
+  }, [address, startAt, sound]);
 
   const { phase, problem, saving, buffering, needsTap, slow } = state;
   const spinning = phase === "loading" || buffering;

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VodPlayback, type VodState } from "@/lib/vod-playback";
+import { type VodOptions, VodPlayback, type VodState } from "@/lib/vod-playback";
 
 const restoreSession = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/session", () => ({ restoreSession }));
@@ -11,6 +11,7 @@ const lib = vi.hoisted(() => {
     static supported = true;
     static isSupported = () => FakeHls.supported;
     static Events = { MANIFEST_PARSED: "parsed", FRAG_LOADING: "loading", FRAG_BUFFERED: "buffered", ERROR: "error" };
+    static ErrorDetails = { LEVEL_EMPTY_ERROR: "empty" };
     static ErrorTypes = { NETWORK_ERROR: "network", MEDIA_ERROR: "media" };
     handlers: Record<string, (e: string, data: unknown) => void> = {};
     url = "";
@@ -43,8 +44,8 @@ const lib = vi.hoisted(() => {
     parsed() {
       this.handlers.parsed("", {});
     }
-    fails(type: "network" | "media", code?: number) {
-      this.handlers.error("", { fatal: true, type, response: { code } });
+    fails(type: "network" | "media", code?: number, details?: string) {
+      this.handlers.error("", { fatal: true, type, details, response: { code } });
     }
   }
   return { FakeHls };
@@ -64,8 +65,8 @@ const state = () => states.at(-1)!;
 const player = () => FakeHls.all.at(-1)!;
 const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
-async function open(options: { sound?: boolean; mayGrow?: () => boolean } = {}) {
-  playback = new VodPlayback(video, { source: "/vod/x", onState: (s) => states.push(s), ...options });
+async function open(options: Partial<VodOptions> = {}) {
+  playback = new VodPlayback(video, { source: () => "/vod/x", onState: (s) => states.push(s), ...options });
   await pass(0);
 }
 
@@ -124,6 +125,52 @@ describe("playing a clip or recording", () => {
     await pass(0);
     expect(state().phase).toBe("ready");
     expect(media.paused).toBe(false);
+  });
+
+  describe("with a longer stretch in reserve", () => {
+    const fallback = { source: () => "/vod/wide", startAt: 25 };
+
+    it("goes over to it when the server keeps refusing, at the same moment", async () => {
+      await open({ fallback });
+      player().fails("network", 502);
+      await pass(500);
+      expect(player().url).toBe("/vod/x/index.m3u8?short");
+      player().fails("network", 502);
+      await pass(0);
+      expect(player().url).toBe("/vod/wide/index.m3u8?short");
+      expect(player().config.startPosition).toBe(25);
+      player().parsed();
+      expect(state().phase).toBe("ready");
+    });
+
+    it("goes over to it at once when there is nothing in the first", async () => {
+      await open({ fallback });
+      player().fails("network", 200, "empty");
+      await pass(0);
+      expect(player().url).toBe("/vod/wide/index.m3u8?short");
+    });
+
+    it("comes to an end when that is refused too", async () => {
+      await open({ fallback });
+      for (let i = 0; i < 6 && state().phase !== "failed"; i++) {
+        player().fails("network", 502);
+        await pass(3000);
+      }
+      expect(state()).toMatchObject({ phase: "failed", problem: "server" });
+    });
+
+    it("doesn't blame the server for a recording that is gone", async () => {
+      await open({ fallback });
+      player().fails("network", 404);
+      expect(state()).toMatchObject({ phase: "failed", problem: "missing" });
+      expect(FakeHls.all).toHaveLength(1);
+    });
+  });
+
+  it("says that a recording with nothing in it is gone", async () => {
+    await open();
+    player().fails("network", 200, "empty");
+    expect(state()).toMatchObject({ phase: "failed", problem: "missing" });
   });
 
   it("says at once that a recording is gone", async () => {

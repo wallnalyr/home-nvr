@@ -22,15 +22,37 @@ const KEEP_MS = 30000;
 const KEEP_BYTES = 64 * 1024 * 1024;
 
 export class UpstreamError extends Error {
-  constructor(readonly status: number) {
-    super(`Frigate answered ${status}`);
+  constructor(
+    readonly status: number,
+    what = `answered ${status}`,
+  ) {
+    super(`Frigate ${what}`);
+  }
+}
+
+const CAMERA_PATH = /^\/vod\/([^/]+)\/start\/([\d.]+)\/end\/([\d.]+)\//;
+
+/**
+ * How many recording files Frigate has for the time that a path asks for; null
+ * if it can't tell. Depending on its version, Frigate reports a recording that
+ * is gone as an error of the server.
+ */
+export async function countRecordings(path: string): Promise<number | null> {
+  const [, camera, after, before] = path.match(CAMERA_PATH) ?? [];
+  if (!camera) return null;
+  try {
+    const res = await fromFrigate(`/api/${camera}/recordings?after=${after}&before=${before}`);
+    const list = await res.json();
+    return Array.isArray(list) ? list.length : null;
+  } catch {
+    return null;
   }
 }
 
 /** Fetch from Frigate. The time limit is for its answer to start, not for all of it. */
 export async function fromFrigate(path: string, signal?: AbortSignal): Promise<Response> {
   const limit = new AbortController();
-  const timer = setTimeout(() => limit.abort(new UpstreamError(504)), ANSWER_MS);
+  const timer = setTimeout(() => limit.abort(new UpstreamError(504, `gave no answer within ${ANSWER_MS / 1000} s`)), ANSWER_MS);
   try {
     const res = await fetch(`${FRIGATE_URL}${path}`, {
       cache: "no-store",
@@ -83,7 +105,7 @@ class Piece {
     for (;;) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const stalled = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new UpstreamError(504)), STALL_MS);
+        timer = setTimeout(() => reject(new UpstreamError(504, "stopped sending")), STALL_MS);
       });
       const { done, value } = await Promise.race([reader.read(), stalled])
         .catch((error) => {
@@ -101,13 +123,13 @@ class Piece {
       this.size += value.length;
       this.wake();
     }
-    if (expected && this.size < expected) throw new UpstreamError(502);
+    if (expected && this.size < expected) throw new UpstreamError(502, "sent only a part");
   }
 
   private async until(size: number) {
     while (this.size < size) {
       if (this.failed) throw this.failed;
-      if (this.done) throw new UpstreamError(502);
+      if (this.done) throw new UpstreamError(502, "sent only a part");
       await new Promise<void>((resolve) => this.waiting.push(resolve));
     }
   }

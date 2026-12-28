@@ -1,9 +1,9 @@
 "use client";
 
-import { use, useState, useCallback, useMemo } from "react";
+import { use, useState, useCallback, useEffect, useMemo } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { authFetcher } from "@/lib/fetcher";
-import { ClipPlayer } from "@/components/events/clip-player";
+import { ClipLoading, ClipPlayer } from "@/components/events/clip-player";
 import { RecordingPlayer } from "@/components/recordings/recording-player";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,7 @@ import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, Trash2 } from "lucide-r
 import { useRouter } from "next/navigation";
 import { format } from "date-fns";
 import { tzDate } from "@/lib/timezone";
+import { loadPlayer } from "@/lib/vod-playback";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useSwipeNavigation } from "@/hooks/use-swipe-navigation";
@@ -24,6 +25,9 @@ const PADDING_OPTIONS = [
   { label: "1m", value: 60 },
   { label: "5m", value: 300 },
 ];
+
+/** How often to ask whether an event that is still going on has ended */
+const ONGOING_REFRESH_MS = 10000;
 
 export default function EventDetailPage({
   params,
@@ -59,7 +63,14 @@ export default function EventDetailPage({
   const { data: event, isLoading, mutate } = useSWR<FrigateEvent | FrigateEvent[]>(
     `/api/frigate/events?event_id=${id}`,
     authFetcher,
-    { fallbackData: listed }
+    {
+      // One that was still going on when it was listed may have ended since
+      fallbackData: listed?.end_time ? listed : undefined,
+      refreshInterval: (latest) => {
+        const current = Array.isArray(latest) ? latest[0] : latest;
+        return current && !current.end_time ? ONGOING_REFRESH_MS : 0;
+      },
+    }
   );
   const [deleting, setDeleting] = useState(false);
   const [toggling, setToggling] = useState(false);
@@ -135,12 +146,16 @@ export default function EventDetailPage({
     }
   }, [id, eventData, mutate, toggling]);
 
-  // Opened from a link: the clip can load while the details do
+  useEffect(() => {
+    loadPlayer().catch(() => {});
+  }, []);
+
+  // Opened from a link: only the details say which camera and time to play
   if (isLoading && !eventData) {
     return (
       <div className="p-4 space-y-4">
         <Skeleton className="h-8 w-24" />
-        <ClipPlayer key={id} eventId={id} />
+        <ClipLoading eventId={id} />
         <Skeleton className="h-20 w-full rounded-lg" />
       </div>
     );
@@ -247,7 +262,7 @@ export default function EventDetailPage({
           endTime={timelineRange.end}
         />
       ) : eventData.has_clip ? (
-        <ClipPlayer key={id} eventId={id} event={eventData} />
+        <ClipPlayer key={id} event={eventData} />
       ) : eventData.has_snapshot ? (
         <div className="camera-feed-container rounded-xl overflow-hidden">
           {/* eslint-disable-next-line @next/next/no-img-element */}
