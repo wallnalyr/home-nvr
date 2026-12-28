@@ -62,6 +62,22 @@ export const CameraFeed = memo(function CameraFeed({
     if (isFullscreen && mode === null && !muted) setMuted(true);
   }
 
+  const muteIfRefused = useCallback((error: { name: string }) => {
+    // The player gave the video something else to load, and plays that itself
+    if (error.name === "AbortError") return;
+    if (videoRef.current) videoRef.current.muted = true;
+    setMuted(true);
+  }, []);
+
+  // The player may also mute the video itself, to be allowed to play it
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!isFullscreen || !video) return;
+    const onVolume = () => setMuted(video.muted);
+    video.addEventListener("volumechange", onVolume);
+    return () => video.removeEventListener("volumechange", onVolume);
+  }, [isFullscreen, mode]);
+
   const enterFullscreen = useCallback(() => {
     setIsFullscreen(true);
 
@@ -72,10 +88,7 @@ export const CameraFeed = memo(function CameraFeed({
     if (video && mode !== null) {
       video.muted = false;
       setMuted(false);
-      video.play().catch(() => {
-        video.muted = true;
-        setMuted(true);
-      });
+      video.play().catch(muteIfRefused);
     }
 
     // Element fullscreen is unavailable on iPhone — the CSS overlay
@@ -84,7 +97,7 @@ export const CameraFeed = memo(function CameraFeed({
     if (el?.requestFullscreen) {
       el.requestFullscreen().catch(() => {});
     }
-  }, [mode, zoomContainerRef]);
+  }, [mode, zoomContainerRef, muteIfRefused]);
 
   const exitFullscreen = useCallback(() => {
     const video = videoRef.current;
@@ -102,15 +115,12 @@ export const CameraFeed = memo(function CameraFeed({
     if (muted) {
       video.muted = false;
       setMuted(false);
-      video.play().catch(() => {
-        video.muted = true;
-        setMuted(true);
-      });
+      video.play().catch(muteIfRefused);
     } else {
       video.muted = true;
       setMuted(true);
     }
-  }, [muted]);
+  }, [muted, muteIfRefused]);
 
   // Follow native fullscreen exits (Escape key, system gesture)
   useEffect(() => {

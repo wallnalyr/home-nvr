@@ -5,13 +5,15 @@
 // statistics.
 
 import { RefObject, useEffect, useRef } from "react";
+import { useOwnVideo } from "@/hooks/use-own-video";
 import type { LiveHealthSample, LivePlayerError } from "@/types/live-player";
 
 interface WebRtcPlayerProps {
   /** go2rtc's name of the stream */
   stream: string;
   className?: string;
-  videoRef: RefObject<HTMLVideoElement | null>;
+  /** Gets its video element; null when another player has taken over */
+  outerRef: RefObject<HTMLVideoElement | null> | null;
   muted: boolean;
   onPlaying: () => void;
   onError: (error: LivePlayerError, description: string) => void;
@@ -24,12 +26,13 @@ const STALL_TIMEOUT_MS = 3000;
 export function WebRtcPlayer({
   stream,
   className,
-  videoRef,
+  outerRef,
   muted,
   onPlaying,
   onError,
   onHealthSample,
 }: WebRtcPlayerProps) {
+  const videoRef = useOwnVideo(outerRef);
   const callbacks = useRef({ onPlaying, onError, onHealthSample });
   useEffect(() => {
     callbacks.current = { onPlaying, onError, onHealthSample };

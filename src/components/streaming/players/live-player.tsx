@@ -13,7 +13,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { cn } from "@/lib/utils";
-import { liveLadder } from "@/lib/live-ladder";
+import { type LiveChoice, liveLadder } from "@/lib/live-ladder";
 import { liveTimings } from "@/lib/live-timings";
 import { cameraLive } from "@/lib/startup";
 import type { LiveHealthSample, LivePlayerError, LivePlayerMode } from "@/types/live-player";
@@ -39,6 +39,8 @@ const STILL_UNTIL_LIVE_MS = 200;
 const STILL_WHILE_LIVE_MS = 60_000;
 // The players have their own, shorter limits. This is for one that says nothing.
 const NO_PICTURE_MS = 15_000;
+
+const noop = () => {};
 
 function useVisible(): boolean {
   return useSyncExternalStore(
@@ -70,7 +72,7 @@ export function LivePlayer({
   onLive,
 }: LivePlayerProps) {
   const ladder = useMemo(() => liveLadder(camera, hasSubStream), [camera, hasSubStream]);
-  const { mode, stream } = useSyncExternalStore(
+  const { mode, stream, keep } = useSyncExternalStore(
     ladder.subscribe,
     ladder.getSnapshot,
     ladder.getServerSnapshot,
@@ -80,17 +82,29 @@ export function LivePlayer({
   const canPlay = useInBrowser() && !offline;
 
   // A change remounts the player in the same render, and the new one is
-  // covered by the stills until it plays
+  // covered until it plays: by the stills, or by the player before it if that
+  // still has a picture
   const player = `${mode}_${stream}`;
-  const [shown, setShown] = useState({ player, ready: false, starved: false });
+  const [shown, setShown] = useState({
+    ...{ player, mode, stream, ready: false, starved: false },
+    run: 0, // one player after the other, also when it's the same one again
+  });
+  const [kept, setKept] = useState<(LiveChoice & { run: number }) | null>(null);
   if (shown.player !== player || ((!visible || offline) && shown.ready)) {
-    setShown({ player, ready: false, starved: false });
+    if (shown.player !== player && keep && shown.ready) {
+      setKept({ mode: shown.mode, stream: shown.stream, run: shown.run });
+    }
+    const next = shown.player === player ? shown.run : shown.run + 1;
+    setShown({ player, mode, stream, run: next, ready: false, starved: false });
   }
   const ready = shown.ready && shown.player === player && visible && !offline;
+  if (kept && (ready || !visible || offline)) setKept(null);
+  const showing = ready || kept !== null;
+  const { run } = shown;
 
   useEffect(() => {
-    onLive(ready ? mode : null);
-  }, [ready, mode, onLive]);
+    onLive(showing ? mode : null);
+  }, [showing, mode, onLive]);
 
   useEffect(() => {
     if (offline) return;
@@ -137,27 +151,28 @@ export function LivePlayer({
 
   const onPlaying = useCallback(
     (drawn = false) => {
-      setShown({ player, ready: true, starved: false });
+      setShown((s) => (s.run === run ? { ...s, ready: true, starved: false } : s));
       cameraLive();
       liveTimings.live(camera, performance.now(), mode, stream === camera, drawn);
     },
-    [player, mode, stream, camera],
+    [run, mode, stream, camera],
   );
   const onWaiting = useCallback(
-    () => setShown({ player, ready: false, starved: false }),
-    [player],
+    () => setShown((s) => (s.run === run ? { ...s, ready: false, starved: false } : s)),
+    [run],
   );
   const onStarved = useCallback(
-    () => setShown((s) => (s.ready ? s : { player, ready: false, starved: true })),
-    [player],
+    () => setShown((s) => (s.ready || s.run !== run ? s : { ...s, starved: true })),
+    [run],
   );
   const onError = useCallback(
-    (error: LivePlayerError, description: string) => {
+    (error: LivePlayerError, description: string, stillShown = false) => {
       liveTimings.dropped(camera, `${mode}: ${error}, ${description}`);
-      ladder.failed(error, !offline);
+      ladder.failed(error, !offline, stillShown);
     },
     [ladder, camera, mode, offline],
   );
+  const dropKept = useCallback(() => setKept(null), []);
   const onHealthSample = useCallback((sample: LiveHealthSample) => ladder.sample(sample), [ladder]);
 
   useEffect(() => {
@@ -171,12 +186,10 @@ export function LivePlayer({
 
   // Hidden until it has a picture. One that has video but doesn't start may be
   // waiting to be seen, so that one goes under the stills.
-  const className = cn(
-    "absolute inset-0 h-full w-full object-contain",
-    !ready && !shown.starved && "hidden",
-  );
+  const place = "absolute inset-0 h-full w-full object-contain";
+  const className = cn(place, !ready && !shown.starved && "hidden");
   const stillInterval =
-    !visible || offline ? null : ready ? STILL_WHILE_LIVE_MS : STILL_UNTIL_LIVE_MS;
+    !visible || offline ? null : showing ? STILL_WHILE_LIVE_MS : STILL_UNTIL_LIVE_MS;
   const onPicture = useCallback(
     () => liveTimings.still(camera, performance.now()),
     [camera],
@@ -184,42 +197,43 @@ export function LivePlayer({
 
   return (
     <>
-      {canPlay && mode === "mse" && (
-        <MsePlayer
-          key={player}
-          stream={stream}
-          className={className}
-          videoRef={videoRef}
-          muted={muted}
-          onPlaying={onPlaying}
-          onStarved={onStarved}
-          onWaiting={onWaiting}
-          onError={onError}
-          onHealthSample={onHealthSample}
-        />
-      )}
-      {canPlay && mode === "webrtc" && (
-        <WebRtcPlayer
-          key={player}
-          stream={stream}
-          className={className}
-          videoRef={videoRef}
-          muted={muted}
-          onPlaying={onPlaying}
-          onError={onError}
-          onHealthSample={onHealthSample}
-        />
-      )}
-      {canPlay && mode === "jsmpeg" && (
-        <JsmpegPlayer
-          key={player}
-          camera={camera}
-          className={className}
-          onPlaying={onPlaying}
-          onWaiting={onWaiting}
-        />
-      )}
-      <div className={cn("absolute inset-0", ready && "invisible")}>
+      {canPlay && (kept ? [kept, shown] : [shown]).map((choice) => {
+        const key = choice.run;
+        const now = choice === shown;
+        const props = {
+          className: now ? className : place,
+          onPlaying: now ? onPlaying : noop,
+        };
+        if (choice.mode === "jsmpeg") {
+          return (
+            <JsmpegPlayer
+              key={key}
+              camera={camera}
+              {...props}
+              onWaiting={now ? onWaiting : dropKept}
+            />
+          );
+        }
+        const video = {
+          ...props,
+          stream: choice.stream,
+          outerRef: now ? videoRef : null,
+          muted: now ? muted : true,
+          onError: now ? onError : dropKept,
+          onHealthSample: now ? onHealthSample : undefined,
+        };
+        return choice.mode === "webrtc" ? (
+          <WebRtcPlayer key={key} {...video} />
+        ) : (
+          <MsePlayer
+            key={key}
+            {...video}
+            onStarved={now ? onStarved : noop}
+            onWaiting={now ? onWaiting : dropKept}
+          />
+        );
+      })}
+      <div className={cn("absolute inset-0", showing && "invisible")}>
         <CameraStill
           camera={camera}
           interval={stillInterval}

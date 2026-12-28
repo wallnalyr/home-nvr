@@ -11,6 +11,7 @@
 
 import { RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { isSafari } from "@/lib/browser";
+import { useOwnVideo } from "@/hooks/use-own-video";
 import { canPaintFrames, FramePainter } from "@/lib/frame-painter";
 import { cn } from "@/lib/utils";
 import type { LiveHealthSample, LivePlayerError } from "@/types/live-player";
@@ -19,7 +20,8 @@ type MSEPlayerProps = {
   /** go2rtc's name of the stream */
   stream: string;
   className?: string;
-  videoRef: RefObject<HTMLVideoElement | null>;
+  /** Gets its video element; null when another player has taken over */
+  outerRef: RefObject<HTMLVideoElement | null> | null;
   muted: boolean;
   /** It has a picture; `drawn` if it draws the video, see `refused` below */
   onPlaying: (drawn: boolean) => void;
@@ -27,7 +29,8 @@ type MSEPlayerProps = {
   onStarved: () => void;
   /** It lost its picture and is connecting again */
   onWaiting: () => void;
-  onError: (error: LivePlayerError, description: string) => void;
+  /** It can't go on; `stillShown` if it does, but only by drawing */
+  onError: (error: LivePlayerError, description: string, stillShown?: boolean) => void;
   onHealthSample?: (sample: LiveHealthSample) => void;
 };
 
@@ -41,8 +44,24 @@ const RETRY_DELAYS = [1000, 3000, 5000];
 const REFUSED_OPEN_MS = 300;
 // Drawing, without anything coming in for this long
 const SILENCE_MS = 6000;
-// Not more often than this does a touch start a new connection
-const TOUCH_RECONNECT_MS = 10_000;
+// An iPhone drops a tap when something appears on the page while it works out
+// what was tapped, or within 0.4 s after that (WebKit's ContentChangeObserver).
+// So nothing may change on the screen before this long after a touch.
+const TAP_MS = 600;
+// So much has to play under the drawing before that ends
+const PROVEN_S = 1.5;
+// Not more often than this does a touch give the video to a new player
+const HAND_OVER_AGAIN_MS = 10_000;
+
+function joined(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const all = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    all.set(part, at);
+    at += part.length;
+  }
+  return all;
+}
 
 declare global {
   interface Window {
@@ -53,7 +72,7 @@ declare global {
 export function MsePlayer({
   stream,
   className,
-  videoRef,
+  outerRef,
   muted,
   onPlaying,
   onStarved,
@@ -74,6 +93,7 @@ export function MsePlayer({
     "opus", // OPUS Chrome, Firefox
   ];
 
+  const videoRef = useOwnVideo(outerRef);
   const [isPlaying, setIsPlaying] = useState(false);
   const lastJumpTimeRef = useRef(0);
 
@@ -109,11 +129,11 @@ export function MsePlayer({
   }, [onPlaying, onStarved, onWaiting, onError]);
 
   const handleError = useCallback(
-    (error: LivePlayerError, description: string) => {
+    (error: LivePlayerError, description: string, stillShown = false) => {
       console.error(
         `${stream}: MSE ${error}, ${description} Negotiated codecs: ${mseCodecRef.current ?? "none"}`,
       );
-      callbacks.current.onError(error, description);
+      callbacks.current.onError(error, description, stillShown);
     },
     [stream],
   );
@@ -150,7 +170,12 @@ export function MsePlayer({
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // What is wrong with the player that waits under the canvas
   const brokenRef = useRef<string | null>(null);
-  const touchReconnectAtRef = useRef(-Infinity);
+  // Gives the player the video from the last keyframe on, if it had none so far
+  const openLateRef = useRef<(() => void) | null>(null);
+  const takeOverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handOverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handedOverAtRef = useRef(-Infinity);
+  const reportedRef = useRef(false);
 
   const startDrawing = () => {
     if (drawingRef.current) return;
@@ -190,6 +215,12 @@ export function MsePlayer({
   const stopDrawing = () => {
     if (openTimerRef.current) clearTimeout(openTimerRef.current);
     if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+    if (handOverTimerRef.current) clearTimeout(handOverTimerRef.current);
+    if (takeOverTimerRef.current) clearTimeout(takeOverTimerRef.current);
+    takeOverTimerRef.current = null;
+    handOverTimerRef.current = null;
+    handedOverAtRef.current = -Infinity;
+    reportedRef.current = false;
     painterRef.current?.close();
     painterRef.current = null;
     brokenRef.current = null;
@@ -201,40 +232,67 @@ export function MsePlayer({
   };
 
   const onPlayingAfterAll = () => {
-    if (!drawingRef.current) return;
+    if (!drawingRef.current || takeOverTimerRef.current) return;
     const ws = wsRef.current;
-    const takeOver = () => {
-      if (!drawingRef.current || !ws || wsRef.current !== ws || videoRef.current?.paused) return;
+    const video = videoRef.current;
+    if (!ws || !video) return;
+    const from = video.currentTime;
+    // Some video it only turns out to be unable to decode after some of it
+    const check = () => {
+      takeOverTimerRef.current = null;
+      if (!drawingRef.current || wsRef.current !== ws || video.paused || brokenRef.current) return;
+      if (video.currentTime - from < PROVEN_S) {
+        takeOverTimerRef.current = setTimeout(check, 250);
+        return;
+      }
       stopDrawing();
       onPicture();
     };
-    const video = videoRef.current;
-    if (video?.requestVideoFrameCallback) video.requestVideoFrameCallback(takeOver);
-    else takeOver();
+    takeOverTimerRef.current = setTimeout(check, PROVEN_S * 1000);
+  };
+
+  // The browser plays what it is given now, but it may not have opened the
+  // player while it refused. The same connection then feeds a new one, while
+  // the drawing goes on until that plays.
+  const handOver = () => {
+    handOverTimerRef.current = null;
+    if (!drawingRef.current || !wsRef.current) return;
+    handedOverAtRef.current = Date.now();
+    if (brokenRef.current) return reportBroken();
+    if (!openLateRef.current) return;
+    if (msRef.current?.readyState === "open") {
+      openLateRef.current();
+      return;
+    }
+    openPlayer(() => openLateRef.current?.());
+    play();
+  };
+
+  const reportBroken = () => {
+    if (!brokenRef.current || reportedRef.current) return;
+    reportedRef.current = true;
+    handleError("mse-decode", brokenRef.current, true);
   };
 
   useEffect(() => {
     if (!drawing) return;
-    // play() has to be called right here: a moment later doesn't count
     const onTouch = () => {
       const video = videoRef.current;
       if (!video || !drawingRef.current || !video.paused) return;
-      if (brokenRef.current) {
-        const description = brokenRef.current;
-        onDisconnect();
-        handleError("mse-decode", description);
-        return;
+      if (video.buffered.length > 0) jumpToLive();
+      if (
+        !handOverTimerRef.current &&
+        Date.now() - handedOverAtRef.current > HAND_OVER_AGAIN_MS
+      ) {
+        handOverTimerRef.current = setTimeout(handOver, TAP_MS);
       }
-      const ready = video.buffered.length > 0;
-      if (ready) jumpToLive();
-      const allowed = video.play();
-      allowed?.catch(() => {}); // still refused: the drawing goes on
-      if (ready || msRef.current?.readyState === "open") return;
-      if (Date.now() - touchReconnectAtRef.current < TOUCH_RECONNECT_MS) return;
-      touchReconnectAtRef.current = Date.now();
-      onDisconnect();
-      callbacks.current.onWaiting();
-      onConnect();
+      // This has to be called right here: a moment later doesn't count
+      video.play()?.catch((er: { name: string }) => {
+        if (er.name !== "NotAllowedError" || !handOverTimerRef.current) return;
+        // Still refused, as after scrolling: the drawing goes on
+        clearTimeout(handOverTimerRef.current);
+        handOverTimerRef.current = null;
+      });
     };
     const events = ["touchend", "click", "keydown"] as const;
     for (const event of events) document.addEventListener(event, onTouch, true);
@@ -380,6 +438,7 @@ export function MsePlayer({
 
     stopDrawing();
     initRef.current = null;
+    openLateRef.current = null;
 
     wsRef.current?.addEventListener("message", (ev) => {
       if (typeof ev.data === "string") {
@@ -397,11 +456,6 @@ export function MsePlayer({
 
     // Reset the MSE response flag for this new connection
     mseResponseReceivedRef.current = false;
-
-    // Create a fresh MediaSource for this connection to avoid stale sourceopen events
-    // from previous connections interfering with this one
-    const MediaSourceConstructor = window.ManagedMediaSource ?? MediaSource;
-    msRef.current = new MediaSourceConstructor();
 
     onMse();
   }, []);
@@ -506,6 +560,41 @@ export function MsePlayer({
     });
   };
 
+  // A fresh MediaSource every time, to avoid stale sourceopen events from
+  // previous connections interfering with this one
+  const openPlayer = (onOpened: () => void) => {
+    const MediaSourceConstructor = window.ManagedMediaSource ?? MediaSource;
+    const mediaSource = new MediaSourceConstructor();
+    msRef.current = mediaSource;
+    const opened = () => {
+      if (msRef.current === mediaSource) onOpened();
+    };
+
+    if (window.ManagedMediaSource) {
+      // safari
+      mediaSource.addEventListener("sourceopen", opened, { once: true });
+
+      if (videoRef.current) {
+        videoRef.current.disableRemotePlayback = true;
+        videoRef.current.srcObject = mediaSource;
+      }
+    } else {
+      // non safari
+      mediaSource.addEventListener(
+        "sourceopen",
+        () => {
+          URL.revokeObjectURL(videoRef.current?.src || "");
+          opened();
+        },
+        { once: true },
+      );
+      if (videoRef.current) {
+        videoRef.current.src = URL.createObjectURL(mediaSource);
+        videoRef.current.srcObject = null;
+      }
+    }
+  };
+
   const onMse = () => {
     // Asked for once the player is open, but see startDrawing
     let requested = false;
@@ -529,29 +618,7 @@ export function MsePlayer({
     };
     requestRef.current = request;
 
-    if (window.ManagedMediaSource) {
-      // safari
-      msRef.current?.addEventListener("sourceopen", request, { once: true });
-
-      if (videoRef.current) {
-        videoRef.current.disableRemotePlayback = true;
-        videoRef.current.srcObject = msRef.current;
-      }
-    } else {
-      // non safari
-      msRef.current?.addEventListener(
-        "sourceopen",
-        () => {
-          URL.revokeObjectURL(videoRef.current?.src || "");
-          request();
-        },
-        { once: true },
-      );
-      if (videoRef.current && msRef.current) {
-        videoRef.current.src = URL.createObjectURL(msRef.current);
-        videoRef.current.srcObject = null;
-      }
-    }
+    openPlayer(request);
     play();
 
     onmessageRef.current["mse"] = (msg) => {
@@ -560,35 +627,12 @@ export function MsePlayer({
       // Store the codec value for error logging
       mseCodecRef.current = msg.value;
 
+      const buf = new Uint8Array(2 * 1024 * 1024);
+      let bufLen = 0;
       let sb: SourceBuffer | undefined;
-      try {
-        sb = msRef.current?.addSourceBuffer(msg.value);
-        if (sb?.mode) {
-          sb.mode = "segments";
-        }
-      } catch (e) {
-        if (drawingRef.current) {
-          // The canvas does without the player
-          if (!(e instanceof DOMException) || e.name !== "InvalidStateError") {
-            brokenRef.current = "The browser refused this video.";
-          }
-        } else {
-          if (wsRef.current) {
-            onDisconnect();
-          }
-          // Safari sometimes throws this error
-          if (e instanceof DOMException && e.name === "InvalidStateError") {
-            handleError("startup", "The browser closed the video player (InvalidStateError).");
-          } else {
-            const name = e instanceof Error ? e.name : "unknown";
-            handleError("mse-decode", `The browser refused this video (${name}).`);
-          }
-          return;
-        }
-      }
 
-      sb?.addEventListener("updateend", () => {
-        if (sb.updating) return;
+      const onUpdateEnd = () => {
+        if (!sb || sb.updating) return;
 
         try {
           if (bufLen > 0) {
@@ -611,10 +655,64 @@ export function MsePlayer({
         } catch {
           // no-op
         }
-      });
+      };
 
-      const buf = new Uint8Array(2 * 1024 * 1024);
-      let bufLen = 0;
+      const openBuffer = () => {
+        sb = msRef.current?.addSourceBuffer(msg.value);
+        if (sb?.mode) {
+          sb.mode = "segments";
+        }
+        sb?.addEventListener("updateend", onUpdateEnd);
+      };
+
+      openLateRef.current = () => {
+        try {
+          openBuffer();
+        } catch (e) {
+          // Closed again: the next touch gives it another try
+          if (e instanceof DOMException && e.name === "InvalidStateError") return;
+          brokenRef.current = "The browser refused this video.";
+          reportBroken();
+          return;
+        }
+        openLateRef.current = null;
+        if (!sb || !initRef.current) return;
+        const recent = painterRef.current?.recent() ?? [];
+        // The video is somewhere on, not at 0 where the player starts. Right
+        // after a keyframe there may be too little of it yet to go to.
+        const goThere = () => {
+          if (!videoRef.current?.buffered.length) return;
+          sb?.removeEventListener("updateend", goThere);
+          jumpToLive();
+        };
+        sb.addEventListener("updateend", goThere);
+        appendingRef.current = true;
+        sb.appendBuffer(joined([new Uint8Array(initRef.current), ...recent]));
+      };
+
+      try {
+        openBuffer();
+        openLateRef.current = null;
+      } catch (e) {
+        if (drawingRef.current) {
+          // The canvas does without the player
+          if (!(e instanceof DOMException) || e.name !== "InvalidStateError") {
+            brokenRef.current = "The browser refused this video.";
+          }
+        } else {
+          if (wsRef.current) {
+            onDisconnect();
+          }
+          // Safari sometimes throws this error
+          if (e instanceof DOMException && e.name === "InvalidStateError") {
+            handleError("startup", "The browser closed the video player (InvalidStateError).");
+          } else {
+            const name = e instanceof Error ? e.name : "unknown";
+            handleError("mse-decode", `The browser refused this video (${name}).`);
+          }
+          return;
+        }
+      }
 
       ondataRef.current = (data) => {
         totalBytesLoaded.current += data.byteLength;
@@ -664,7 +762,7 @@ export function MsePlayer({
     if (buffered.length > 0) {
       const liveEdge = buffered.end(buffered.length - 1);
       // Jump to the live edge
-      videoRef.current.currentTime = liveEdge - 0.75;
+      videoRef.current.currentTime = Math.max(buffered.start(buffered.length - 1), liveEdge - 0.75);
       lastJumpTimeRef.current = Date.now();
     }
   };
@@ -901,6 +999,7 @@ export function MsePlayer({
         onError={(e) => {
           if (drawingRef.current) {
             brokenRef.current = `Error ${e.currentTarget.error?.code} before it could play.`;
+            if (handedOverAtRef.current > 0) reportBroken();
             return;
           }
 

@@ -18,6 +18,8 @@ const CATCHING_UP = 3;
 // Given video for this long without returning a picture, it won't anymore
 const NOTHING_MS = 4000;
 const MAX_ERRORS = 3;
+// Of the video kept for the browser's player, see `recent`
+const MAX_RECENT_BYTES = 24 * 1024 * 1024;
 
 export function canPaintFrames(): boolean {
   return typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined";
@@ -34,6 +36,8 @@ export class FramePainter {
   private readonly splitter = new Fmp4Splitter();
   private init: Uint8Array | null = null;
   private codec: string | null;
+  private readonly units: Uint8Array[] = [];
+  private unitBytes = 0;
   private track = 0;
   private scale = 90000;
   private config: VideoDecoderConfig | null = null;
@@ -61,20 +65,44 @@ export class FramePainter {
     try {
       for (const unit of this.splitter.push(new Uint8Array(data))) {
         if (videoTrackId(unit) !== null) this.describe(unit);
-        else this.frame(unit);
+        else this.keep(unit);
       }
     } catch {
       this.fail();
     }
   }
 
+  /**
+   * All that came since the last keyframe: what another player needs to start
+   * with the picture of right now. Null if there is no keyframe to start with.
+   */
+  recent(): Uint8Array[] | null {
+    return this.units.length > 0 ? [...this.units] : null;
+  }
+
   close(): void {
     this.closed = true;
+    this.forget();
     clearTimeout(this.nothingTimer);
     cancelAnimationFrame(this.raf);
     this.latest?.close();
     this.latest = null;
     this.stopDecoder();
+  }
+
+  private keep(fragment: Uint8Array): void {
+    const key = fragmentStartsWithKeyframe(fragment, this.track);
+    if (key || this.unitBytes > MAX_RECENT_BYTES) this.forget();
+    if (key || this.units.length > 0) {
+      this.units.push(fragment);
+      this.unitBytes += fragment.length;
+    }
+    this.frame(fragment, key);
+  }
+
+  private forget(): void {
+    this.units.length = 0;
+    this.unitBytes = 0;
   }
 
   private describe(init: Uint8Array): void {
@@ -113,8 +141,7 @@ export class FramePainter {
     if (decoder && decoder.state !== "closed") decoder.close();
   }
 
-  private frame(fragment: Uint8Array): void {
-    const key = fragmentStartsWithKeyframe(fragment, this.track);
+  private frame(fragment: Uint8Array, key: boolean | null): void {
     if (key === null) return; // sound
     const timing = fragmentTiming(fragment);
     const data = fragmentPayload(fragment);
