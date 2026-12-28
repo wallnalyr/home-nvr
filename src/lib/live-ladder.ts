@@ -32,6 +32,7 @@ export class LiveLadder {
   /** Everything failed: jsmpeg until the next reset */
   private stuck = false;
   private choice: LiveChoice;
+  private readonly start: LiveChoice;
 
   constructor(
     readonly streams: string[],
@@ -42,6 +43,7 @@ export class LiveLadder {
     this.governor = new LiveStreamGovernor(streams.length + 1, now);
     this.governor.subscribe(this.update);
     this.choice = this.choose();
+    this.start = { mode: "mse", stream: streams[0] };
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -52,6 +54,9 @@ export class LiveLadder {
   };
 
   getSnapshot = (): LiveChoice => this.choice;
+
+  /** What the server puts on the page, where nothing is known of the browser. */
+  getServerSnapshot = (): LiveChoice => this.start;
 
   /** The player gave up. `cameraOnline` is what the server says about it. */
   failed(error: LivePlayerError, cameraOnline: boolean): void {
@@ -118,10 +123,11 @@ export class LiveLadder {
 
 const ladders = new Map<string, LiveLadder>();
 
-/** Browser only: the ladder of a camera. */
+/** The ladder of a camera. On the server, one that only serves to start with. */
 export function liveLadder(camera: string, hasSubStream: boolean): LiveLadder {
   // See frigate-config-gen.ts for the names
   const streams = hasSubStream ? [camera, `${camera}_sub`] : [camera];
+  if (typeof window === "undefined") return new LiveLadder(streams, true, true);
   const key = streams.join("|");
   let ladder = ladders.get(key);
   if (!ladder) {

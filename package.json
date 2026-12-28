@@ -46,6 +46,7 @@
     "@types/web-push": "^3.6.4",
     "eslint": "^9",
     "eslint-config-next": "16.1.7",
+    "jsdom": "^26.1.0",
     "prisma": "^5.22.0",
     "tailwindcss": "^4",
     "typescript": "^5",

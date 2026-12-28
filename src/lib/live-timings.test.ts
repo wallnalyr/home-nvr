@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { LiveTimings, type LiveOpening } from "./live-timings";
+import { describe, expect, it, vi } from "vitest";
+import { BUILD_HEADER, connectionProbeScript, LiveTimings, type LiveOpening } from "./live-timings";
 
 function recorder(arrivedAt: number | null = null, saved = false) {
   let last: LiveOpening | null = null;
@@ -65,5 +65,31 @@ describe("LiveTimings", () => {
     t.left(2000);
     t.left(3000);
     expect(last()?.left).toBe(2000);
+  });
+});
+
+describe("connectionProbeScript", () => {
+  /** Runs the script on a page of build "b1" that a server of `build` answers. */
+  async function run(build: string | null, saved: boolean) {
+    const deleted: string[] = [];
+    const reload = vi.fn();
+    const caches = {
+      keys: async () => ["camera-monitor-v4", "camera-monitor-shell-v2"],
+      delete: async (name: string) => deleted.push(name),
+    };
+    const fetch = async () => new Response(null, build === null ? {} : { headers: { [BUILD_HEADER]: build } });
+    new Function("window", "fetch", "caches", "location", connectionProbeScript("b1"))(
+      saved ? { __SAVED_PAGE__: 1 } : {}, fetch, caches, { reload },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return { reloads: reload.mock.calls.length, deleted };
+  }
+
+  it("replaces a saved page of another version, and only that", async () => {
+    expect(await run("b2", true)).toEqual({ reloads: 1, deleted: ["camera-monitor-shell-v2"] });
+    expect(await run("b1", true)).toEqual({ reloads: 0, deleted: [] });
+    expect(await run("b2", false)).toEqual({ reloads: 0, deleted: [] });
+    // Not logged in, or a server that doesn't say
+    expect(await run(null, true)).toEqual({ reloads: 0, deleted: [] });
   });
 });
