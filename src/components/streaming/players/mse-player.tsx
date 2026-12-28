@@ -456,16 +456,17 @@ export function MsePlayer({
           sb.mode = "segments";
         }
       } catch (e) {
+        if (wsRef.current) {
+          onDisconnect();
+        }
         // Safari sometimes throws this error
         if (e instanceof DOMException && e.name === "InvalidStateError") {
-          if (wsRef.current) {
-            onDisconnect();
-          }
           handleError("startup", "The browser closed the video player (InvalidStateError).");
-          return;
         } else {
-          throw e; // Re-throw if it's not the error we're handling
+          const name = e instanceof Error ? e.name : "unknown";
+          handleError("mse-decode", `The browser refused this video (${name}).`);
         }
+        return;
       }
 
       sb?.addEventListener("updateend", () => {
