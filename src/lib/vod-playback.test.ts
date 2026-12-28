@@ -27,6 +27,13 @@ const lib = vi.hoisted(() => {
     }
     attachMedia() {}
     stopLoad() {}
+    loads = 0;
+    startLoad() {
+      this.loads++;
+    }
+    arrived(end: number) {
+      this.handlers.buffered("", { frag: { end } });
+    }
     resumeBuffering() {
       this.resumed++;
     }
@@ -51,6 +58,7 @@ let playback: VodPlayback;
 let refuse: (muted: boolean) => boolean;
 let media: { paused: boolean; time: number; ready: number; buffered: [number, number][]; native: string };
 let visible: boolean;
+let reachable: boolean;
 
 const state = () => states.at(-1)!;
 const player = () => FakeHls.all.at(-1)!;
@@ -67,6 +75,11 @@ beforeEach(() => {
   FakeHls.supported = true;
   states = [];
   visible = true;
+  reachable = true;
+  vi.stubGlobal("fetch", async () => {
+    if (!reachable) throw new TypeError("Load failed");
+    return new Response(null, { status: 204 });
+  });
   refuse = () => false;
   restoreSession.mockReset();
   media = { paused: true, time: 0, ready: 0, buffered: [], native: "" };
@@ -98,6 +111,7 @@ beforeEach(() => {
 afterEach(() => {
   playback.destroy();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -272,5 +286,118 @@ describe("playing a clip or recording", () => {
     document.dispatchEvent(new Event("visibilitychange"));
     await pass(0);
     expect(media.paused).toBe(true);
+  });
+
+  /** Restarts get the same video again, up to the same point */
+  async function failsAt(end: number, code: number) {
+    player().parsed();
+    await pass(0);
+    media.time = end - 1;
+    media.buffered = [[0, end]];
+    player().arrived(end);
+    player().fails("network", code);
+    await pass(3000);
+  }
+
+  it("ends when the server stops at the same point again and again", async () => {
+    await open();
+    for (let i = 0; i < 8 && state().phase !== "failed"; i++) await failsAt(8, 504);
+    expect(state()).toMatchObject({ phase: "failed", problem: "server" });
+    expect(FakeHls.all.length).toBeLessThan(5);
+  });
+
+  it("goes on as long as every restart gets further, and counts anew after a jump", async () => {
+    await open();
+    for (let i = 1; i < 10; i++) await failsAt(8 * i, 500);
+    expect(state().phase).not.toBe("failed");
+    for (let i = 0; i < 2; i++) await failsAt(72, 500);
+    media.time = 10;
+    video.dispatchEvent(new Event("seeking"));
+    for (let i = 0; i < 2; i++) await failsAt(11, 500);
+    expect(state().phase).not.toBe("failed");
+  });
+
+  it("plays what it has while the connection is gone, and keeps asking for more", async () => {
+    await open();
+    player().parsed();
+    await pass(0);
+    media.time = 5;
+    media.ready = 4;
+    media.buffered = [[0, 25]];
+    reachable = false;
+    player().fails("network", 0);
+    await pass(2000);
+    expect(FakeHls.all).toHaveLength(1);
+    expect(player().loads).toBe(1);
+    expect(media.paused).toBe(false);
+  });
+
+  async function loseConnection() {
+    await open();
+    player().parsed();
+    await pass(0);
+    media.time = 5;
+    reachable = false;
+    for (let i = 0; i < 4; i++) {
+      player().fails("network", 0);
+      await pass(3000);
+    }
+    expect(state()).toMatchObject({ phase: "failed", problem: "connection" });
+  }
+
+  it("goes on by itself when the server can be reached again, without any event", async () => {
+    await loseConnection();
+    await pass(30000);
+    expect(state().phase).toBe("failed");
+    reachable = true;
+    await pass(2000);
+    expect(state().phase).toBe("loading");
+    expect(player().config.startPosition).toBe(5);
+  });
+
+  it("goes on when the browser says it is online", async () => {
+    await loseConnection();
+    window.dispatchEvent(new Event("online"));
+    await pass(0);
+    expect(state().phase).toBe("loading");
+  });
+
+  it("doesn't start over by itself when the connection was never gone", async () => {
+    await open();
+    for (let i = 0; i < 4; i++) {
+      player().fails("network", 0);
+      await pass(3000);
+    }
+    expect(state().phase).toBe("failed");
+    await pass(60000);
+    expect(state().phase).toBe("failed");
+  });
+
+  it("leaves the sound on for the tap that starts it, whichever button that is", async () => {
+    refuse = () => true;
+    await open({ sound: true });
+    player().parsed();
+    await pass(0);
+    expect(state().needsTap).toBe(true);
+    expect(video.muted).toBe(false);
+  });
+
+  it("collects a short stretch again after a jump", async () => {
+    await open();
+    player().parsed();
+    const dry = async (at: number) => {
+      media.paused = false;
+      media.time = at;
+      media.buffered = [[0, at]];
+      video.dispatchEvent(new Event("waiting"));
+      media.buffered = [[0, at + 3.5]];
+      await pass(1000);
+      return media.paused;
+    };
+    expect(await dry(5)).toBe(false);
+    expect(await dry(9)).toBe(true); // now it wants more than that
+    media.time = 40;
+    video.dispatchEvent(new Event("seeking"));
+    expect(await dry(41)).toBe(false);
   });
 });

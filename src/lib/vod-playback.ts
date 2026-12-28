@@ -57,6 +57,15 @@ const SAVING_RETRY_MS = 2000;
 const SAVING_LIMIT_MS = 75000;
 const CHECK_MS = 500;
 const STALLED = -1;
+/** With this much video left to play, a broken connection needs no restart yet */
+const ENOUGH_S = 2;
+const RELOAD_MS = 2000;
+/** A larger step than this is a jump by the user, not the player skipping a gap */
+const JUMP_S = 1.5;
+/** Asks whether the server can be reached at all */
+const PROBE_URL = "/api/ping";
+const PROBE_EVERY_MS = 2000;
+const PROBE_LIMIT_MS = 4000;
 const SLOW_MS = 8000;
 /** Nothing arrived and nothing moved for this long: the connection is dead */
 const STALL_MS = 15000;
@@ -94,6 +103,14 @@ export class VodPlayback {
   private renewedLogin = false;
   private wantsToPlay = true;
   private position = 0;
+  /** Where the video last was, to tell a jump by the user from a restart */
+  private at = 0;
+  /** How far the video had arrived when it last failed */
+  private failedAt = -1;
+  /** The server could not be reached; it is asked until it can */
+  private outage = false;
+  private probing = false;
+  private probeTimer: ReturnType<typeof setTimeout> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private checkTimer: ReturnType<typeof setInterval>;
   private lastProgress = "";
@@ -117,7 +134,13 @@ export class VodPlayback {
     // iPhones tell the library to stop loading while there is enough video, and
     // don't always tell it to go on: after a jump, it would never load again.
     const resume = () => this.hls?.resumeBuffering();
-    on(video, "seeking", resume);
+    on(video, "seeking", () => {
+      resume();
+      this.onSeeking();
+    });
+    on(video, "timeupdate", () => {
+      if (video.currentTime > 0 && !video.seeking) this.at = video.currentTime;
+    });
     on(video, "waiting", () => {
       resume();
       this.onRanDry();
@@ -139,6 +162,7 @@ export class VodPlayback {
       if (video.error && !video.ended) this.onMediaError();
     });
     on(document, "visibilitychange", () => this.onVisibility());
+    on(window, "online", () => this.onReachable());
     this.checkTimer = setInterval(() => this.check(), CHECK_MS);
     this.set(LOADING);
     void this.start();
@@ -149,6 +173,7 @@ export class VodPlayback {
     this.run++;
     clearInterval(this.checkTimer);
     if (this.retryTimer) clearTimeout(this.retryTimer);
+    if (this.probeTimer) clearTimeout(this.probeTimer);
     for (const f of this.cleanups) f();
     this.dropPlayer();
   }
@@ -157,6 +182,7 @@ export class VodPlayback {
   retry() {
     this.method = "short";
     this.retries = 0;
+    this.failedAt = -1;
     this.repaired = false;
     this.savingSince = null;
     this.renewedLogin = false;
@@ -200,7 +226,7 @@ export class VodPlayback {
   }
 
   private rememberPosition() {
-    if (this.video.currentTime > 0) this.position = this.video.currentTime;
+    if (this.video.currentTime > 0) this.at = this.position = this.video.currentTime;
   }
 
   private async start() {
@@ -256,7 +282,9 @@ export class VodPlayback {
     hls.on(Events.FRAG_LOADING, (_, data) => {
       this.loading = data.frag.stats;
     });
-    hls.on(Events.FRAG_BUFFERED, () => {
+    hls.on(Events.FRAG_BUFFERED, (_, data) => {
+      // A restart gets what came before the failure again, which proves nothing
+      if (data.frag.end <= this.failedAt + 0.1) return;
       this.retries = 0;
       this.renewedLogin = false;
     });
@@ -297,7 +325,12 @@ export class VodPlayback {
       if (video.muted) return needsTap();
       // Not with sound, then
       video.muted = true;
-      video.play().catch((again) => refused(again) && needsTap());
+      video.play().catch((again) => {
+        if (!refused(again)) return;
+        // Any tap that starts it may start the sound too
+        video.muted = false;
+        needsTap();
+      });
     });
   }
 
@@ -319,6 +352,7 @@ export class VodPlayback {
   }
 
   private async renewLogin() {
+    this.noteFailure();
     const run = ++this.run;
     const renewed = !this.renewedLogin && (await restoreSession());
     if (run !== this.run) return;
@@ -337,10 +371,76 @@ export class VodPlayback {
       this.progressAt = 0;
       return;
     }
+    if (status <= 0) this.probe();
+    // What has arrived goes on playing, and most breaks are over before its end
+    if (this.hls && this.state.phase === "ready" && this.ahead() > ENOUGH_S) {
+      const { hls } = this;
+      if (this.retryTimer) clearTimeout(this.retryTimer);
+      this.retryTimer = setTimeout(() => this.hls === hls && hls.startLoad(), RELOAD_MS);
+      return;
+    }
+    this.noteFailure();
     // Each of these took a long wait already
     if (status === STALLED || status === 504) this.retries++;
     if (this.retries >= RETRY_DELAYS_MS.length) return this.fail(status >= 500 ? "server" : "connection");
     this.restartIn(RETRY_DELAYS_MS[this.retries++]);
+  }
+
+  private noteFailure() {
+    this.failedAt = Math.max(this.failedAt, this.position, this.video.currentTime + this.ahead());
+  }
+
+  private onSeeking() {
+    const { currentTime } = this.video;
+    const jumped = Math.abs(currentTime - this.at) > JUMP_S;
+    this.at = currentTime;
+    if (!jumped) return;
+    // Elsewhere, everything counts anew
+    this.retries = 0;
+    this.failedAt = -1;
+    this.ranDry = 0;
+    if (this.collecting) this.collecting = { seconds: COLLECT_S[0], since: Date.now() };
+  }
+
+  /**
+   * Find out if the connection is gone, and if so, when it is back. A tunnel
+   * like Tailscale can drop without the browser noticing.
+   */
+  private probe() {
+    if (this.probing || this.destroyed) return;
+    this.probing = true;
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(), PROBE_LIMIT_MS);
+    fetch(PROBE_URL, { cache: "no-store", signal: limit.signal })
+      .then(
+        // The answer of a proxy whose server is away doesn't count
+        (res) => res.status < 500,
+        () => false,
+      )
+      .then((reached) => {
+        clearTimeout(timer);
+        this.probing = false;
+        if (this.destroyed) return;
+        if (reached) return void (this.outage && this.onReachable());
+        this.outage = true;
+        this.probeTimer = setTimeout(() => {
+          // Coming back to the app starts again by itself
+          if (document.visibilityState === "visible") this.probe();
+        }, PROBE_EVERY_MS);
+      });
+  }
+
+  /** The connection is back after it was gone: go on where it stopped. */
+  private onReachable() {
+    this.outage = false;
+    if (this.destroyed || document.visibilityState !== "visible") return;
+    const failed = this.state.phase === "failed";
+    if (failed ? this.state.problem !== "connection" : this.waitingSince === null || this.ahead() > ENOUGH_S) return;
+    this.retries = 0;
+    this.rememberPosition();
+    if (failed) this.set(LOADING);
+    void this.start();
   }
 
   private restartIn(ms: number) {
