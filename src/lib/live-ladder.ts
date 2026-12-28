@@ -11,6 +11,11 @@ export interface LiveChoice {
   mode: LivePlayerMode;
   /** go2rtc's name of the stream; jsmpeg plays the camera instead */
   stream: string;
+  /**
+   * The player before this one still has a picture. It stays on the screen
+   * until this one has its own.
+   */
+  keep?: true;
 }
 
 /**
@@ -61,7 +66,7 @@ export class LiveLadder {
   getServerSnapshot = (): LiveChoice => this.start;
 
   /** The player gave up. `cameraOnline` is what the server says about it. */
-  failed(error: LivePlayerError, cameraOnline: boolean): void {
+  failed(error: LivePlayerError, cameraOnline: boolean, stillShown = false): void {
     if (this.choice.mode === "webrtc") {
       this.noWebRtc = true;
     } else if (error === "not-allowed") {
@@ -73,7 +78,7 @@ export class LiveLadder {
     } else if (!this.governor.playerError(error, cameraOnline)) {
       this.stuck = true;
     }
-    this.update();
+    this.change(stillShown);
   }
 
   sample(sample: LiveHealthSample): void {
@@ -90,7 +95,7 @@ export class LiveLadder {
     if (!this.notAllowed || this.choice.mode !== "jsmpeg") return;
     this.notAllowed = false;
     this.noWebRtc = false;
-    this.update();
+    this.change(true);
   };
 
   /** The app went to the background, or the camera off the screen. */
@@ -128,12 +133,14 @@ export class LiveLadder {
     return { mode: rung === streams.length ? "jsmpeg" : "mse", stream };
   }
 
-  private update = (): void => {
+  private update = (): void => this.change(false);
+
+  private change(keep: boolean): void {
     const next = this.choose();
     if (next.mode === this.choice.mode && next.stream === this.choice.stream) return;
-    this.choice = next;
+    this.choice = keep ? { ...next, keep } : next;
     for (const listener of this.listeners) listener();
-  };
+  }
 }
 
 const ladders = new Map<string, LiveLadder>();

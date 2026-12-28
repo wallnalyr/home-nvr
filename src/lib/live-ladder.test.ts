@@ -96,7 +96,7 @@ describe("LiveLadder, when the browser doesn't play by itself", () => {
     l.failed("stalled", true);
     expect(l.getSnapshot().mode).toBe("jsmpeg");
     l.touched();
-    expect(l.getSnapshot()).toEqual({ mode: "mse", stream: "cam" });
+    expect(l.getSnapshot()).toEqual({ mode: "mse", stream: "cam", keep: true });
   });
 
   it("asks again when the app comes back", () => {
