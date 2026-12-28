@@ -1,6 +1,6 @@
 /**
  * Nothing but an answer. The live page asks for it first, to learn how long
- * the connection took (see earlyRequestScript in relay-feed.ts).
+ * the connection took (see connectionProbeScript in live-timings.ts).
  */
 export const dynamic = "force-dynamic";
 

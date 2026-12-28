@@ -88,6 +88,13 @@ export async function toggleFrigateEventRetain(id: string, retain: boolean) {
   });
 }
 
+/** The config file as Frigate has it. */
+export async function getFrigateRawConfig(): Promise<string> {
+  // One JSON string, but sent as text
+  const answer = await frigateRequest("/config/raw");
+  return typeof answer === "string" ? answer : JSON.parse(await answer.text());
+}
+
 export async function saveFrigateConfig(configYaml: string) {
   const res = await fetch(`${FRIGATE_URL}/api/config/save?save_option=restart`, {
     method: "POST",

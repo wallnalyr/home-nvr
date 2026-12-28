@@ -4,14 +4,29 @@ import yaml from "js-yaml";
 const mocks = vi.hoisted(() => ({
   cameraFindMany: vi.fn(),
   systemConfigFindUnique: vi.fn(),
+  getRaw: vi.fn(),
+  save: vi.fn(),
+  rows: new Map<string, string>(),
 }));
 
 vi.mock("@/lib/db", () => ({
   prisma: {
     camera: { findMany: mocks.cameraFindMany },
-    systemConfig: { findUnique: mocks.systemConfigFindUnique },
+    systemConfig: {
+      findUnique: mocks.systemConfigFindUnique,
+      upsert: async ({ create }: { create: { key: string; value: string } }) =>
+        mocks.rows.set(create.key, create.value),
+      deleteMany: async ({ where }: { where: { key: string } }) => mocks.rows.delete(where.key),
+    },
   },
 }));
+
+vi.mock("@/lib/frigate-client", () => ({
+  getFrigateRawConfig: mocks.getRaw,
+  saveFrigateConfig: mocks.save,
+}));
+
+vi.mock("fs/promises", () => ({ writeFile: vi.fn() }));
 
 vi.mock("@/lib/hardware-detect", () => ({
   detectGPU: () => ({ enabled: false, type: "none", vramMB: 0 }),
@@ -19,7 +34,7 @@ vi.mock("@/lib/hardware-detect", () => ({
   resolveDetectorType: () => "cpu",
 }));
 
-import { generateFrigateConfig } from "@/lib/frigate-config-gen";
+import { generateFrigateConfig, regenerateFrigateConfig } from "@/lib/frigate-config-gen";
 
 const SQUARE = [
   [0.1, 0.1],
@@ -149,5 +164,59 @@ describe("generateFrigateConfig", () => {
   it("keeps 0.17+/0.18 record.continuous syntax", async () => {
     const { cameras } = await generate(makeCamera());
     expect(cameras.front.record.continuous.days).toBe(7);
+  });
+});
+
+describe("regenerateFrigateConfig", () => {
+  let running: string;
+
+  beforeEach(async () => {
+    mocks.rows.clear();
+    mocks.save.mockReset();
+    mocks.cameraFindMany.mockResolvedValue([makeCamera()]);
+    mocks.systemConfigFindUnique.mockImplementation(
+      async ({ where }: { where: { key: string } }) =>
+        mocks.rows.has(where.key) ? { key: where.key, value: mocks.rows.get(where.key) } : null,
+    );
+    running = await generateFrigateConfig();
+    mocks.getRaw.mockImplementation(async () => running);
+    mocks.save.mockImplementation(async (yaml: string) => {
+      running = yaml;
+    });
+  });
+
+  it("doesn't restart Frigate for the config it already has", async () => {
+    running = `# comment\n${running}`;
+    await regenerateFrigateConfig();
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+
+  it("pushes a change, an unknown state, or when told to", async () => {
+    mocks.cameraFindMany.mockResolvedValue([makeCamera({ detectFps: 10 })]);
+    await regenerateFrigateConfig();
+    expect(mocks.save).toHaveBeenCalledTimes(1);
+    mocks.getRaw.mockRejectedValueOnce(new Error("down"));
+    await regenerateFrigateConfig();
+    expect(mocks.save).toHaveBeenCalledTimes(2);
+    await regenerateFrigateConfig({ force: true });
+    expect(mocks.save).toHaveBeenCalledTimes(3);
+    await regenerateFrigateConfig();
+    expect(mocks.save).toHaveBeenCalledTimes(3);
+  });
+
+  it("tries again after a failed push, though the file may be right", async () => {
+    mocks.save.mockRejectedValueOnce(new Error("refused"));
+    await expect(regenerateFrigateConfig({ force: true })).rejects.toThrow();
+    await regenerateFrigateConfig();
+    expect(mocks.save).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the force of a call that waits for another one", async () => {
+    await Promise.all([
+      regenerateFrigateConfig(),
+      regenerateFrigateConfig(),
+      regenerateFrigateConfig({ force: true }),
+    ]);
+    expect(mocks.save).toHaveBeenCalledTimes(1);
   });
 });

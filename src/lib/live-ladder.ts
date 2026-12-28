@@ -1,0 +1,136 @@
+// The rules are those of Frigate's web app (LiveCameraView.tsx,
+// LiveDashboardView.tsx and use-auto-live-stream.ts; MIT License, Copyright (c)
+// 2026 Frigate, Inc.), see THIRD_PARTY_NOTICES.md.
+
+import { LiveStreamGovernor } from "@/lib/live-stream-governor";
+import type { LiveHealthSample, LivePlayerError, LivePlayerMode } from "@/types/live-player";
+
+const NEW_CONNECTION_MS = 60_000;
+
+export interface LiveChoice {
+  mode: LivePlayerMode;
+  /** go2rtc's name of the stream; jsmpeg plays the camera instead */
+  stream: string;
+}
+
+/**
+ * Which player shows a camera, and which of its streams.
+ *
+ * It starts with the browser's video player (MSE) on the main stream. If the
+ * browser can't decode that, WebRTC gets a try, which uses another decoder.
+ * If the connection can't keep up, the sub stream comes next, and a minute
+ * later the main one again. jsmpeg is what is left when nothing else works.
+ *
+ * One per camera for as long as the app is open, so that a camera opened again
+ * goes on with what worked.
+ */
+export class LiveLadder {
+  private readonly governor: LiveStreamGovernor;
+  private readonly listeners = new Set<() => void>();
+  private cannotDecode = false;
+  private noWebRtc = false;
+  /** Everything failed: jsmpeg until the next reset */
+  private stuck = false;
+  private choice: LiveChoice;
+
+  constructor(
+    readonly streams: string[],
+    private readonly mseSupported: boolean,
+    private readonly webRtcSupported: boolean,
+    now?: () => number,
+  ) {
+    this.governor = new LiveStreamGovernor(streams.length + 1, now);
+    this.governor.subscribe(this.update);
+    this.choice = this.choose();
+  }
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  getSnapshot = (): LiveChoice => this.choice;
+
+  /** The player gave up. `cameraOnline` is what the server says about it. */
+  failed(error: LivePlayerError, cameraOnline: boolean): void {
+    if (this.choice.mode === "webrtc") {
+      this.noWebRtc = true;
+    } else if (error === "mse-decode" && this.webRtcSupported && !this.noWebRtc) {
+      this.cannotDecode = true;
+    } else if (!this.governor.playerError(error, cameraOnline)) {
+      this.stuck = true;
+    }
+    this.update();
+  }
+
+  sample(sample: LiveHealthSample): void {
+    this.governor.sample(sample);
+  }
+
+  /** Once a second while the camera is on the screen. */
+  tick(): void {
+    if (!this.stuck && !this.cannotDecode) this.governor.tick();
+  }
+
+  /** The app went to the background, or the camera off the screen. */
+  pause(): void {
+    this.governor.resetHistory();
+  }
+
+  /** ...and came back. After a while the connection may be another one. */
+  resume(awayMs: number): void {
+    this.stuck = false;
+    this.noWebRtc = false;
+    if (awayMs > NEW_CONNECTION_MS) this.governor.reset();
+    else this.governor.resetHistory();
+    this.update();
+  }
+
+  /**
+   * Start over from the top, but leave out what this browser can't decode:
+   * that is still so.
+   */
+  reset(): void {
+    this.resume(Infinity);
+  }
+
+  private choose(): LiveChoice {
+    const { rung } = this.governor.getSnapshot();
+    const { streams } = this;
+    const stream = streams[Math.min(rung, streams.length - 1)];
+    if (this.stuck) return { mode: "jsmpeg", stream };
+    if (this.cannotDecode || !this.mseSupported) {
+      const usable = this.webRtcSupported && !this.noWebRtc;
+      return { mode: usable ? "webrtc" : "jsmpeg", stream: streams[0] };
+    }
+    return { mode: rung === streams.length ? "jsmpeg" : "mse", stream };
+  }
+
+  private update = (): void => {
+    const next = this.choose();
+    if (next.mode === this.choice.mode && next.stream === this.choice.stream) return;
+    this.choice = next;
+    for (const listener of this.listeners) listener();
+  };
+}
+
+const ladders = new Map<string, LiveLadder>();
+
+/** Browser only: the ladder of a camera. */
+export function liveLadder(camera: string, hasSubStream: boolean): LiveLadder {
+  // See frigate-config-gen.ts for the names
+  const streams = hasSubStream ? [camera, `${camera}_sub`] : [camera];
+  const key = streams.join("|");
+  let ladder = ladders.get(key);
+  if (!ladder) {
+    ladder = new LiveLadder(
+      streams,
+      "MediaSource" in window || "ManagedMediaSource" in window,
+      "RTCPeerConnection" in window,
+    );
+    ladders.set(key, ladder);
+  }
+  return ladder;
+}

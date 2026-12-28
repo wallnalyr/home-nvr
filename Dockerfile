@@ -45,6 +45,7 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/prisma ./prisma
 COPY --chown=nextjs:nodejs scripts/entrypoint.sh ./entrypoint.sh
+COPY THIRD_PARTY_NOTICES.md ./
 
 # Copy prisma CLI and engines for runtime migrations (pinned to v5 via package-lock.json)
 COPY --from=deps --chown=nextjs:nodejs /app/node_modules/prisma ./node_modules/prisma

@@ -9,7 +9,8 @@ export async function register() {
       console.error("[Audio] Label normalization failed:", err);
     });
 
-    // Push Frigate config on startup (cameras may have been added while Frigate was starting)
+    // Push Frigate config on startup, if it is not the one Frigate has (cameras
+    // may have been added while Frigate was starting)
     const { regenerateFrigateConfig } = await import(
       "@/lib/frigate-config-gen"
     );

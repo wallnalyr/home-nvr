@@ -4,7 +4,7 @@ A self-hosted network video recorder with live camera feeds, AI-powered object a
 
 ## Features
 
-- **Live Streaming** — Every camera is kept ready on the server and is live a fraction of a second after you open it, with go2rtc MSE and WebRTC as fallbacks
+- **Live Streaming** — Every camera shows what it sees right away and plays as full video moments later, with several players to fall back on, the way Frigate's own app does it
 - **Object Detection** — Person, car, animal, package, and more via Frigate's AI models (CPU, Coral TPU, or NVIDIA TensorRT)
 - **Audio Detection** — Fire alarms, glass breaking, screams, barking, and other sounds via Frigate's YAMNet model, configurable per camera
 - **Continuous Recording** — Configurable retention per camera with hour-by-hour playback via HLS
@@ -62,7 +62,7 @@ The app will:
 2. Run database migrations
 3. Push camera config to Frigate
 4. Connect to MQTT for real-time event notifications
-5. Keep every camera's live video ready (see [Live view](#live-view))
+5. Watch over the cameras (see [Live view](#live-view))
 
 ### 3. Add cameras
 
@@ -109,7 +109,7 @@ Deploy as a stack in Portainer. Set environment variables in the Portainer UI �
 | Port | Protocol | Purpose |
 |------|----------|---------|
 | 8554 | TCP | RTSP restream (Frigate). Has no login, so it is only open on the server itself unless you set `RTSP_BIND=0.0.0.0` |
-| 8555 | TCP/UDP | WebRTC media (go2rtc) — required for iOS live view |
+| 8555 | TCP/UDP | WebRTC media (go2rtc) — live view uses it when a browser cannot decode a camera in its normal player |
 | 3000 | TCP | App (internal, routed through Traefik) |
 
 The go2rtc WebSocket is routed through Traefik at `/go2rtc/api/ws`. `NEXT_PUBLIC_APP_URL` must be set so go2rtc advertises the correct WebRTC ICE candidates.
@@ -126,20 +126,23 @@ These rules are partly in the labels in `docker-compose.yml`. When you update, u
 
 ## Live view
 
-A video can only start at a keyframe, and go2rtc makes each new viewer wait for the camera's next one. So the app keeps one connection to go2rtc per enabled camera and remembers everything since that camera's last keyframe. Opening a camera gets that right away and carries on live (`src/lib/live-relay.ts`, served at `/api/live/<camera>`).
+Live view plays the way [Frigate](https://github.com/blakeblackshear/frigate)'s own web app does it, with its players (see `THIRD_PARTY_NOTICES.md`). For each camera the browser shows, in this order:
 
-- **Cost**: no decoding or re-encoding. Per camera, its own bitrate between the containers and one keyframe interval of video in memory (about 2 MB for 4 Mbps and a 4 s interval, 24 MB at most).
-- **In the browser**: the video goes live on a canvas first, which is quickest, and the normal video player takes over about a second later. Where the browser refuses to autoplay (iOS Low Power Mode), the canvas stays until you open the camera fullscreen, which also brings the sound.
-- **Sub stream**: a camera with a sub stream URL starts on that stream and moves to the main one while it plays: at once on the home network, one camera at a time elsewhere, and not at all while the connection is too slow for it. Away from home this makes the biggest difference, so set it for every camera (**Cameras** > the camera > RTSP URL (Sub Stream)). Its own keyframes are small, and it costs the server nothing extra since the camera makes it. The **Cameras** list marks cameras without one, or whose sub stream doesn't work.
-- **Camera settings**: H.264 on both streams, and an I-frame interval of 1 to 2 seconds (frame rate × seconds; on Hikvision under Video/Audio > Video).
-- **Opening the app**: it opens from a copy of the live page saved on the device, so nothing but the video waits for the network. The copy holds camera names and settings, but no video or camera addresses, everything it asks for needs the login, and logging out deletes it. After an update of the server, the app shows the old version once more and the new one from the next opening.
-- **Slow anyway?** Settings > System shows how the last few openings went on that device, step by step. "connected" late means the phone took that long to reach the server at all, for example while Tailscale wakes up, which no app can shorten. "light start 0 of 4" means that no camera started on a sub stream. "played as" and "gave up on" say which kind of video it was, which player showed it, and why another one was dropped. "picture stayed on the canvas" means that the normal video player showed nothing on this device: the camera is still live, but may have no sound in fullscreen. "frames missing 3x" points at the camera's own connection, and "waited for a keyframe" at a camera that sends few of them: set its I-frame interval to 1 to 2 seconds if it has that setting.
-- **LIVE means a picture**: a camera only counts as live once a frame of it is on the screen. If a player takes the video but shows nothing for 2 seconds, the app moves on to the next way (canvas, video player, WebRTC) and remembers for a day, on that device, what it can't play.
-- **Cameras that don't describe their video**: some cameras (seen with Aqara G100 and G410) leave the video's size and settings out of the RTSP announcement. go2rtc then fills in made-up ones, and iPhones and iPads go by those and show nothing. The relay replaces them with the real ones from the video itself.
-- **Missing frames**: all frames but a keyframe build on earlier ones, so when some are missing (a weak camera Wi-Fi, usually) the last good picture stays and LIVE goes off until the next keyframe, or for 3 seconds at most before the damaged picture shows. iPhones also wipe the decoder of an app in the background; the app then starts it over from the last keyframe. This is about the quick start and the sub stream; the normal video player handles it in its own way.
-- **A camera that sends no video** shows "Camera offline". The app sets up its stream again after 1, 2, 4... up to every 15 minutes, which leaves the other cameras alone. It restarts Frigate, which interrupts all of them, only when no camera works, or once in 6 hours at most.
-- **Fallback**: if the relay has nothing for a camera, the player connects to go2rtc directly, as before.
-- Use HTTPS with HTTP/2 (Traefik's default). Over plain HTTP, browsers allow only six connections, so only the first four cameras use the relay.
+1. **Stills**: five small pictures a second of what the camera sees now, from the moment live view opens until the video plays. Frigate decodes every camera all the time, so these take no waiting.
+2. **The video player** (MSE) on the main stream, straight from go2rtc, with sound. It can start at the camera's next keyframe, so the camera's I-frame interval decides how long the stills stay.
+3. **WebRTC**, if the browser can't decode that. It uses another decoder.
+4. **The sub stream**, if the connection can't keep up with the main one. A minute later the main one gets another try.
+5. **Low quality** (jsmpeg), when none of that works: the pictures Frigate decoded, as video without sound at the detection frame rate. It works for any camera and in any browser.
+
+Good to know:
+
+- **LIVE** shows once a player has a picture. Until then, and whenever a stream is interrupted, the stills are back.
+- **In the background** the players disconnect, as Frigate's do, and start again when you come back.
+- **Camera settings**: H.264 on both streams, and an I-frame interval of 1 to 2 seconds (frame rate × seconds; on Hikvision under Video/Audio > Video). Shorter means that the video starts sooner.
+- **Sub stream**: set it for every camera (**Cameras** > the camera > RTSP URL (Sub Stream)). It is what a slow connection gets, and detection uses it too. The **Cameras** list marks cameras without one, or whose sub stream doesn't work.
+- **Camera connections**: only Frigate and go2rtc connect to the cameras, and Frigate's recording and detection keep the streams running, so they are ready for live view. When a camera drops out, go2rtc dials it again and Frigate restarts its own readers, which has it back a few seconds after the camera is. The app only steps in when no camera works at all: it then restarts Frigate, after 1, 2, 4... up to every 15 minutes. Otherwise Frigate restarts, which interrupts all cameras for a moment, only when a setting that it needs has changed.
+- **Opening the app**: it opens from a copy of the live page saved on the device, so nothing but the pictures and the video waits for the network. The copy holds camera names and settings, but no video or camera addresses, everything it asks for needs the login, and logging out deletes it. After an update of the server, the app shows the old version once more and the new one from the next opening.
+- **Slow anyway?** Settings > System shows how the last few openings went on that device, step by step. "connected" late means the phone took that long to reach the server at all, for example while Tailscale wakes up, which no app can shorten. "played as" says which player showed each camera in the end, and "gave up on" what was tried before that, and why.
 
 ## Environment Variables
 
@@ -186,7 +189,7 @@ scripts/                # CLI utilities (VAPID key gen, password hashing)
 ## Camera Tips
 
 - **Hikvision**: Disable H.264+/Smart Codec in camera settings — it strips keyframes and breaks live streaming. Use standard H.264.
-- **I-frame interval**: Set equal to FPS (e.g., 15 for 15fps). The phone has to decode everything since the last keyframe before it shows live, so a short interval opens faster, most of all on a slow connection.
+- **I-frame interval**: Set equal to FPS (e.g., 15 for 15fps). Live video can only start at a keyframe, so a short interval opens faster.
 - **Sub streams**: Use a sub stream (e.g., 640x480) for detection and the main stream for recording to reduce CPU load.
 - **Passwords**: Hikvision silently truncates passwords to 16 characters.
 

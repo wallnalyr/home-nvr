@@ -23,7 +23,7 @@ export async function POST() {
   // that left Frigate running its old config while showing the user a
   // preview containing their changes.
   try {
-    await regenerateFrigateConfig();
+    await regenerateFrigateConfig({ force: true });
     // Preview only — its failure must not misreport the successful push
     const configYaml = await generateFrigateConfig().catch(() => null);
     return NextResponse.json({
