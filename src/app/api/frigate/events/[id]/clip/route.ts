@@ -16,10 +16,13 @@ export async function GET(request: NextRequest, context: RouteContext) {
       headers["Range"] = range;
     }
 
+    // Limits the wait for an answer, not for the whole clip
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(), 30000);
     const res = await fetch(clipUrl, {
       headers,
-      signal: AbortSignal.timeout(30000),
-    });
+      signal: AbortSignal.any([limit.signal, request.signal]),
+    }).finally(() => clearTimeout(timer));
 
     if (!res.ok && res.status !== 206) {
       return new NextResponse(null, { status: res.status });
@@ -31,10 +34,14 @@ export async function GET(request: NextRequest, context: RouteContext) {
 
     const responseHeaders: Record<string, string> = {
       "Content-Type": "video/mp4",
-      "Accept-Ranges": "bytes",
       "Cache-Control": "private, max-age=3600",
     };
 
+    // Frigate makes the clip while sending it, and then can't serve ranges
+    const acceptRanges = res.headers.get("accept-ranges");
+    if (acceptRanges) {
+      responseHeaders["Accept-Ranges"] = acceptRanges;
+    }
     const contentLength = res.headers.get("content-length");
     if (contentLength) {
       responseHeaders["Content-Length"] = contentLength;
