@@ -37,7 +37,10 @@ export function useRecordingSummary(camera: string | null) {
     summary: data || [],
     // Not while it asks again: that would take a playing recording off the page
     isLoading: isLoading && !error,
-    /** There is no list, not even an earlier one: it isn't known what is recorded */
-    failed: !!error && !data,
+    /**
+     * Why there is no list, not even an earlier one: Frigate doesn't answer, or
+     * it does, but with an error of its own, as with a damaged database.
+     */
+    problem: !error || data ? null : error.message === "500" ? ("unreadable" as const) : ("unreachable" as const),
   };
 }

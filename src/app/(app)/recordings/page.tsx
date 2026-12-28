@@ -25,7 +25,7 @@ export default function RecordingsPage() {
   const selectedCamera =
     pickedCamera || (cameras.length > 0 ? cameras[0].slug : "");
 
-  const { summary, isLoading: summaryLoading, failed } =
+  const { summary, isLoading: summaryLoading, problem } =
     useRecordingSummary(selectedCamera || null);
 
   // The next tap is likely on an hour
@@ -162,7 +162,7 @@ export default function RecordingsPage() {
                     </>
                   )}
                 </>
-              ) : failed ? (
+              ) : problem ? (
                 <span>Not known yet which hours are recorded</span>
               ) : (
                 <span>No recordings for this date</span>
@@ -211,16 +211,18 @@ export default function RecordingsPage() {
                 Tap an hour to play its recording
               </p>
             </div>
-          ) : failed ? (
+          ) : problem ? (
             <div role="alert" className="flex flex-col items-center justify-center py-10 text-center gap-2">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
               <p className="text-muted-foreground text-sm">
-                Couldn&apos;t get the list of recordings
+                {problem === "unreadable"
+                  ? "Frigate can't read its recordings"
+                  : "Couldn't get the list of recordings"}
               </p>
               <p className="text-muted-foreground/70 text-xs max-w-[280px]">
-                Frigate isn&apos;t answering. After an update it can need a few
-                minutes. This page keeps trying, and you can tap an hour to play
-                it anyway.
+                {problem === "unreadable"
+                  ? "It reports an error, and its log says which. Its database may be damaged. This page keeps trying."
+                  : "Frigate isn't answering. After an update it can need a few minutes. This page keeps trying, and you can tap an hour to play it anyway."}
               </p>
             </div>
           ) : (

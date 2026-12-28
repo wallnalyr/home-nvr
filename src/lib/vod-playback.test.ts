@@ -130,7 +130,8 @@ describe("playing a clip or recording", () => {
   it("keeps looking for more at the end of an event that is still going on", async () => {
     let lengths = [60];
     vi.stubGlobal("fetch", async () => new Response(lengths.map((s) => `#EXTINF:${s},\nx\n`).join("")));
-    await open({ mayGrow: () => true });
+    let growing = true;
+    await open({ mayGrow: () => growing });
     player().parsed();
     media.time = 60;
     media.ended = true;
@@ -141,10 +142,17 @@ describe("playing a clip or recording", () => {
     await pass(4000);
     expect(FakeHls.all).toHaveLength(2);
     expect(player().config.startPosition).toBe(60);
+
+    growing = false; // the event has ended: this is all there is
+    player().parsed();
+    lengths = [60, 10, 10];
+    video.dispatchEvent(new Event("ended"));
+    await pass(20000);
+    expect(FakeHls.all).toHaveLength(2);
   });
 
   describe("with a longer stretch in reserve", () => {
-    const fallback = async () => ({ source: "/vod/wide", startAt: 25 });
+    const fallback = { source: () => "/vod/wide", startAt: 25 };
 
     it("goes over to it when the server keeps refusing, at the same moment", async () => {
       await open({ fallback });
@@ -172,15 +180,6 @@ describe("playing a clip or recording", () => {
         player().fails("network", 502);
         await pass(3000);
       }
-      expect(state()).toMatchObject({ phase: "failed", problem: "server" });
-    });
-
-    it("blames the server when there is no other stretch", async () => {
-      await open({ fallback: async () => null });
-      player().fails("network", 502);
-      await pass(500);
-      player().fails("network", 502);
-      await pass(0);
       expect(state()).toMatchObject({ phase: "failed", problem: "server" });
     });
 

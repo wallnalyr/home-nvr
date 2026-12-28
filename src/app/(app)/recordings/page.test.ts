@@ -66,6 +66,13 @@ describe("recordings page", () => {
     expect(host.textContent).not.toContain("Couldn't get");
   });
 
+  it("tells a Frigate that can't read its recordings from one that doesn't answer", async () => {
+    summary = () => new Response(null, { status: 500 });
+    await open();
+    expect(host.textContent).toContain("Frigate can't read its recordings");
+    expect(host.textContent).not.toContain("isn't answering");
+  });
+
   it("lets an hour play meanwhile, without interruption", async () => {
     summary = () => new Response(null, { status: 502 });
     await open();

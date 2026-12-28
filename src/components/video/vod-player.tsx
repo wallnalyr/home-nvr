@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Clock, Loader2, Play, RotateCw, VideoOff } from "lucide-react";
 import { ZoomableVideoShell } from "@/components/video/zoomable-video-shell";
-import { type VodOptions, type VodProblem, type VodState, VodPlayback } from "@/lib/vod-playback";
+import { type VodProblem, type VodState, VodPlayback } from "@/lib/vod-playback";
 
 interface VodPlayerProps {
   /**
@@ -12,7 +12,7 @@ interface VodPlayerProps {
    */
   source: string | (() => string);
   /** Another stretch with the same video in it, for when the server can't send this one */
-  fallback?: VodOptions["fallback"];
+  fallback?: { source: () => string; startAt: number };
   /** "clip" or "recording" */
   what: string;
   title?: string;
@@ -57,12 +57,12 @@ export function VodPlayer({ source, fallback, what, title, poster, sound = false
   }, [source, fallback, mayGrow]);
 
   const address = typeof source === "string" ? source : null;
-  const hasFallback = !!fallback;
+  const startAt = fallback?.startAt;
   useEffect(() => {
     if (!videoRef.current) return;
     const playback = new VodPlayback(videoRef.current, {
       source: () => address ?? (latest.current.source as () => string)(),
-      fallback: hasFallback ? async () => (await latest.current.fallback?.()) ?? null : undefined,
+      fallback: startAt === undefined ? undefined : { source: () => latest.current.fallback!.source(), startAt },
       sound,
       mayGrow: () => latest.current.mayGrow?.() ?? false,
       onState: setState,
@@ -72,7 +72,7 @@ export function VodPlayer({ source, fallback, what, title, poster, sound = false
       playback.destroy();
       playbackRef.current = null;
     };
-  }, [address, hasFallback, sound]);
+  }, [address, startAt, sound]);
 
   const { phase, problem, saving, buffering, needsTap, slow } = state;
   const spinning = phase === "loading" || buffering;
